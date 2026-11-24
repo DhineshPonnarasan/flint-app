@@ -48,6 +48,8 @@ targets:
       # Settings/Privacy) drop their App Intents / screens here and are picked up automatically.
       - Flint
       - GlanceShared
+      - path: Flint/Resources/golden_hour_loop.mp4
+        buildPhase: resources
       - path: Privacy/Flint/PrivacyInfo.xcprivacy
         buildPhase: resources
     settings:

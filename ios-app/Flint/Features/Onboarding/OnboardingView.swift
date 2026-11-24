@@ -25,91 +25,112 @@ struct OnboardingView: View {
     }
 }
 
-/// M01. At default sizes the composition matches the reference; at accessibility sizes the
-/// column scrolls instead of shrinking or clipping its text.
+/// Welcome: frozen photographic still with additive cloud/river atmosphere.
 private struct WelcomeView: View {
     let onBegin: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            // At accessibility sizes the promises wrap down across the horizon; leave the
-            // decorative orb out there so they stay legible.
-            EmberLandscape(horizonOffset: 20,
-                           orbCenter: typeSize.isAccessibilitySize ? nil : CGPoint(x: 195, y: 470),
-                           orbRadius: 64)
-            GeometryReader { geometry in
-                ScrollView {
-                    VStack(spacing: 0) {
-                        VStack(spacing: 14) {
-                            FlintMark(size: 44)
-                            Text("Flint")
-                                .font(FlintFont.text(44, weight: .bold, relativeTo: .largeTitle))
-                                .tracking(-1)
-                                .foregroundStyle(FlintBrand.bone)
-                                .accessibilityAddTraits(.isHeader)
-                            Text("Make time for what matters.")
-                                .flintTagline(19)
-                                .frame(maxWidth: 280)
-                        }
-                        .padding(.top, typeSize.isAccessibilitySize ? 32 : 104)
-
-                        Spacer(minLength: 32)
-                        VStack(spacing: 14) {
-                            promises
-                            Button("Get started", action: onBegin)
-                                .buttonStyle(EmberButtonStyle())
-                            Text("Open source · built in the open")
-                                .font(FlintFont.text(12, relativeTo: .caption))
-                                .foregroundStyle(FlintBrand.stone)
-                                .multilineTextAlignment(.center)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 40)
-                    .frame(minHeight: geometry.size.height)
+        GeometryReader { geometry in
+            let large = typeSize.isAccessibilitySize
+            ZStack {
+                if reduceMotion {
+                    Image("WelcomeGoldenHour")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
+                        .accessibilityHidden(true)
+                } else {
+                    WelcomeVideoBackground()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
+                        .accessibilityHidden(true)
                 }
-                .scrollBounceBehaviorBasedOnSize()
+
+                if large {
+                    accessibleChrome(onBegin: onBegin)
+                } else {
+                    nativeVideoChrome(onBegin: onBegin)
+                }
             }
+        }
+        .ignoresSafeArea()
+    }
+
+    /// Real, interactive UI over the video; no duplicate chrome in the asset.
+    private func nativeVideoChrome(onBegin: @escaping () -> Void) -> some View {
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                VStack(spacing: 14) {
+                    FlintMark(size: 38)
+                    Text("Flint")
+                        .font(FlintFont.display(44, relativeTo: .largeTitle))
+                        .tracking(-1)
+                        .foregroundStyle(FlintBrand.bone)
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Make time for what matters.")
+                        .font(FlintFont.display(19, relativeTo: .title3))
+                        .foregroundStyle(FlintBrand.softBone)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 300)
+                }
+                .padding(.top, geometry.size.height * 0.145)
+                Spacer(minLength: 0)
+                VStack(spacing: 14) {
+                    Text("No account  ·  No analytics  ·  Every feature free")
+                        .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.bone)
+                        .multilineTextAlignment(.center)
+                    Button("Begin", action: onBegin)
+                        .buttonStyle(EmberButtonStyle())
+                    Text("Open source · built in the open")
+                        .font(FlintFont.text(12, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.stone)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 40)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    /// Three quiet promise tiles (M01). One combined VoiceOver element.
-    private var promises: some View {
-        let items: [(icon: String, label: String)] = [
-            ("lock", "Every feature free"),
-            ("person.crop.circle.badge.xmark", "No account"),
-            ("iphone", "Stays on your phone"),
-        ]
-        // At accessibility sizes three side-by-side tiles break words mid-word, so they stack
-        // as full-width rows with the icon leading.
-        let large = typeSize.isAccessibilitySize
-        let tiles = large ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
-        let tile = large ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 6))
-        return tiles {
-            ForEach(items, id: \.label) { item in
-                tile {
-                    Image(systemName: item.icon)
-                        .font(.system(size: 17, weight: .regular))
-                        .foregroundStyle(FlintBrand.emberText)
-                        .accessibilityHidden(true)
-                    Text(item.label)
-                        .font(FlintFont.text(12, weight: .semibold, relativeTo: .caption))
-                        .foregroundStyle(FlintBrand.bone)
-                        .multilineTextAlignment(large ? .leading : .center)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: large ? .leading : .center)
-                .padding(.horizontal, large ? 10 : 0)
-                .padding(.vertical, 12)
-                .padding(.horizontal, 6)
-                .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(FlintBrand.bone(0.06)))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+    private func accessibleChrome(onBegin: @escaping () -> Void) -> some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 14) {
+                FlintMark(size: 44)
+                Text("Flint")
+                    .font(FlintFont.display(44, relativeTo: .largeTitle))
+                    .tracking(-1)
+                    .foregroundStyle(FlintBrand.bone)
+                    .accessibilityAddTraits(.isHeader)
+                Text("Make time for what matters.")
+                    .font(FlintFont.text(19, relativeTo: .title3))
+                    .foregroundStyle(FlintBrand.softBone)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 280)
             }
+            .padding(.top, 32)
+            Spacer(minLength: 24)
+            VStack(spacing: 14) {
+                Text("No account  ·  No analytics  ·  Every feature free")
+                    .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.bone)
+                    .multilineTextAlignment(.center)
+                Button("Begin", action: onBegin)
+                    .buttonStyle(EmberButtonStyle())
+                Text("Open source · built in the open")
+                    .font(FlintFont.text(12, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.stone)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 40)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Every feature free, no account, stays on your phone")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(FlintBrand.night.opacity(0.28))
     }
 }
 
