@@ -67,6 +67,7 @@ import com.flint.peakfocus.core.common.ui.StreakCoolTop
 import com.flint.peakfocus.core.common.ui.StreakEmberMood
 import com.flint.peakfocus.core.common.ui.StreakFlamePlacement
 import com.flint.peakfocus.core.common.ui.rememberReducedMotion
+import com.flint.peakfocus.core.model.EnforcementSignals
 import com.flint.peakfocus.core.history.FocusDay
 import com.flint.peakfocus.core.history.FocusHistoryBridge
 import com.flint.peakfocus.core.history.FocusHistoryText
@@ -74,6 +75,7 @@ import com.flint.peakfocus.core.history.FocusSummary
 import com.flint.peakfocus.core.history.HistoryAvailability
 import com.flint.peakfocus.core.history.StreakRecoveryPolicy
 import com.flint.peakfocus.core.history.StreakRecoveryProtection
+import com.flint.peakfocus.permissions.AccessibilityPermission
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.launch
 
@@ -262,6 +264,14 @@ private fun StreakRecoveryCard(summary: FocusSummary?) {
     val inspection = androidx.compose.ui.platform.LocalInspectionMode.current
     // Enforcement is a live fact from the real service instance, not the Settings string.
     val enforcementReady = remember(now) { FocusHistoryBridge.enforcementReady() }
+    // A stale Accessibility grant with a dead detector must not credit or commit recovery time.
+    val pathALive = recoveryLivePathA(
+        accessibilityGranted = AccessibilityPermission.isEnabled(
+            context,
+            "com.flint.peakfocus.blocking.accessibility.FlintAccessibilityService",
+        ),
+        pathABound = EnforcementSignals.detectors.pathAConnected,
+    )
     var protection by remember { mutableStateOf<StreakRecoveryProtection.BoundProfile?>(null) }
     // Durable binding is a side effect, never composition: it writes the challenge freeze to
     // disk and must not run while a frame is being built (or in a preview).
@@ -282,8 +292,11 @@ private fun StreakRecoveryCard(summary: FocusSummary?) {
             }
         }
     }
-    val enforcementIntact = remember(now, protection, enforcementReady) {
-        enforcementReady && FocusHistoryBridge.recoveryGuard(context).isEnforcementIntact()
+    val enforcementIntact = remember(now, protection, enforcementReady, pathALive) {
+        recoveryPresentationEnforcementIntact(
+            durableIntact = enforcementReady && FocusHistoryBridge.recoveryGuard(context).isEnforcementIntact(),
+            pathALive = pathALive,
+        )
     }
     val ui = streakRecoveryUi(
         summary = summary,
@@ -315,7 +328,11 @@ private fun StreakRecoveryCard(summary: FocusSummary?) {
         attempt = recoveryAttempt,
         state = recoveryState,
         commit = {
-            when (val result = FocusHistoryBridge.tryCommitStreakRecovery(context, zone = zone)) {
+            when (val result = FocusHistoryBridge.tryCommitStreakRecovery(
+                context,
+                zone = zone,
+                protectionActive = pathALive,
+            )) {
                 is com.flint.peakfocus.core.history.StreakRecoveryCommitter.Result.Success ->
                     RecoveryCommitOutcome.Success
                 is com.flint.peakfocus.core.history.StreakRecoveryCommitter.Result.Rejected ->

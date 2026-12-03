@@ -368,7 +368,173 @@ final class FlintHistoryStreakLifecycleTests: XCTestCase {
             today: today, historyStart: historyStart, calendar: ny), 0)
         XCTAssertEqual(FlintHistoryAggregator.bestRecordedStreak(completedDays: days,
                                                                 historyStart: historyStart, calendar: ny), 3)
+        XCTAssertEqual(FlintHistoryAggregator.rolling30DayBestStreak(completedDays: days, today: today,
+                                                                    historyStart: historyStart, calendar: ny), 3)
     }
+    /// Day -29 is the oldest rolling day; -30 and older remain in lifetime best.
+    func testH29_day29IsInsideRollingWindowButLifetimeBestRemains() {
+        let days = Set((-30...0).map { ny.date(byAdding: .day, value: $0, to: today)! })
+        let older = ny.date(byAdding: .day, value: -31, to: today)!
+        let windowStart = ny.date(byAdding: .day, value: -29, to: today)!
+        XCTAssertEqual(FlintHistoryAggregator.streakWindowStart(today: today, calendar: ny), .some(windowStart))
+        XCTAssertEqual(FlintHistoryAggregator.effectiveStreakHistoryStart(
+            historyStart: historyStart, today: today, calendar: ny), .some(windowStart))
+        XCTAssertEqual(FlintHistoryAggregator.currentStreak(completedDays: days.union([older]), today: today,
+                                                             historyStart: historyStart, calendar: ny), 32)
+        XCTAssertEqual(FlintHistoryAggregator.rolling30DayBestStreak(completedDays: days.union([older]), today: today,
+                                                                     historyStart: historyStart, calendar: ny), 30)
+        XCTAssertEqual(FlintHistoryAggregator.bestRecordedStreak(completedDays: days.union([older]),
+                                                                 historyStart: historyStart, calendar: ny), 32)
+        XCTAssertEqual(FlintHistoryAggregator.rolling30DayBestStreak(
+            completedDays: [ny.date(byAdding: .day, value: -30, to: today)!],
+            today: today, historyStart: historyStart, calendar: ny), 0)
+        XCTAssertEqual(FlintHistoryAggregator.rolling30DayBestStreak(
+            completedDays: [older], today: today, historyStart: historyStart, calendar: ny), 0)
+        XCTAssertEqual(FlintHistoryAggregator.bestRecordedStreak(
+            completedDays: [ny.date(byAdding: .day, value: -30, to: today)!],
+            historyStart: historyStart, calendar: ny), 1)
+    }
+
+    /// Rolling projection caps at 30 while current and lifetime best keep the full run.
+    func testH31_lifetimeBestRetainsHistoryWhileRollingBestCapsAtThirtyDays() {
+        let oldHistory = ny.date(byAdding: .day, value: -60, to: today)!
+        let events = Array(-31...0).flatMap { completedDays($0) }
+        let result = summarize(events, historyStart: oldHistory)
+        XCTAssertEqual(result.streak, 32)
+        XCTAssertEqual(result.bestRecordedStreak, 32)
+        XCTAssertEqual(result.rolling30DayBestStreak, 30)
+        XCTAssertEqual(result.sessions.filter { $0.outcome == .completed }.count, 32)
+    }
+
+    /// The rolling start is computed in the current zone, so rebucketing can cross the boundary.
+    func testH30_timezoneChangeMovesCompletionAcrossWindowBoundary() {
+        var tokyo = Calendar(identifier: .gregorian)
+        tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        let start = ny.date(from: DateComponents(year: 2026, month: 9, day: 29, hour: 1))!
+        let end = start.addingTimeInterval(3600)
+        let events = [
+            FlintHistoryEvent(type: .started, session: "boundary", at: start, plannedEnd: end,
+                              tier: "easy", source: "manual", name: "Focus"),
+            FlintHistoryEvent(type: .completed, session: "boundary", at: end),
+        ]
+        let oldHistory = ny.date(from: DateComponents(year: 2026, month: 8, day: 1))!
+        let inNy = summarize(events, historyStart: oldHistory, calendar: ny)
+        let inTokyo = summarize(events, historyStart: oldHistory, calendar: tokyo)
+        XCTAssertEqual(inNy.bestRecordedStreak, 1) // NY 09-29 is today-29.
+        XCTAssertEqual(inNy.rolling30DayBestStreak, 1)
+        XCTAssertEqual(inTokyo.bestRecordedStreak, 1) // Tokyo 09-29 is today-30 there; lifetime keeps it.
+        XCTAssertEqual(inTokyo.rolling30DayBestStreak, 0)
+    }
+
+    /// Calendar-day addition keeps all 30 local days across the 2026-11-01 fall-back.
+    func testH30_dstFallBackDayStaysInsideThirtyLocalDays() {
+        let fallToday = ny.date(from: DateComponents(year: 2026, month: 11, day: 2))!
+        let history = ny.date(byAdding: .day, value: -60, to: fallToday)!
+        var events: [FlintHistoryEvent] = []
+        for index in 0..<30 {
+            let day = ny.date(byAdding: .day, value: index - 29, to: fallToday)!
+            let start = ny.date(bySettingHour: 9, minute: 0, second: 0, of: day)!
+            let end = ny.date(bySettingHour: 10, minute: 0, second: 0, of: day)!
+            let id = "fall-window-\(index)"
+            events += [
+                FlintHistoryEvent(type: .started, session: id, at: start, plannedEnd: end,
+                                  tier: "easy", source: "manual", name: "Focus"),
+                FlintHistoryEvent(type: .completed, session: id, at: end),
+            ]
+        }
+        let now = ny.date(bySettingHour: 12, minute: 0, second: 0, of: fallToday)!
+        let result = FlintHistoryAggregator.summarize(
+            .init(events: events, historyStart: history, availability: .value),
+            activeSessionID: nil, now: now, calendar: ny)
+        XCTAssertEqual(result.streak, 30)
+        XCTAssertEqual(result.bestRecordedStreak, 30)
+        XCTAssertEqual(result.rolling30DayBestStreak, 30)
+    }
+
+    /// PR-head recorded-zone rule: exactly one day ahead is the ahead-zone anchor and credits;
+    /// anything further ahead is corrupt and cannot extend either run.
+    func testH30_recordedTomorrowAnchorsButFurtherFutureDoesNotCredit() {
+        let oldHistory = ny.date(byAdding: .day, value: -60, to: today)!
+        let ahead = summarize(completedDays(1), historyStart: oldHistory)
+        XCTAssertEqual(ahead.sessions.single.outcome, .completed)
+        XCTAssertEqual(ahead.streak, 1)
+        XCTAssertEqual(ahead.bestRecordedStreak, 1)
+        XCTAssertEqual(ahead.rolling30DayBestStreak, 1)
+
+        let corrupt = summarize(completedDays(2), historyStart: oldHistory)
+        XCTAssertEqual(corrupt.sessions.single.outcome, .completed)
+        XCTAssertEqual(corrupt.streak, 0)
+        XCTAssertEqual(corrupt.bestRecordedStreak, 0)
+    }
+
+    /// The ahead-zone anchor consumes one of the 30 creditable days; it cannot add a 31st.
+    func testH31_recordedTomorrowAnchorStillCapsAtThirtyDays() {
+        let oldHistory = ny.date(byAdding: .day, value: -60, to: today)!
+        var events: [FlintHistoryEvent] = []
+        for offset in -29...0 {
+            let id = "cap-\(offset)"
+            let start = at(dayOffset: offset, hour: 9)
+            let end = at(dayOffset: offset, hour: 10)
+            events.append(FlintHistoryEvent(
+                type: .started, session: id, at: start, plannedEnd: start.addingTimeInterval(3600),
+                tier: "easy", source: "manual", name: "Focus", timeZone: ny))
+            events.append(FlintHistoryEvent(
+                type: .completed, session: id, at: end, timeZone: ny))
+        }
+        let aheadID = "ahead-zone-anchor"
+        let aheadStart = at(dayOffset: 1, hour: 9)
+        let aheadEnd = at(dayOffset: 1, hour: 10)
+        events.append(FlintHistoryEvent(
+            type: .started, session: aheadID, at: aheadStart,
+            plannedEnd: aheadStart.addingTimeInterval(3600),
+            tier: "easy", source: "manual", name: "Focus", timeZone: ny))
+        events.append(FlintHistoryEvent(
+            type: .completed, session: aheadID, at: aheadEnd, timeZone: ny))
+
+        let result = summarize(events, historyStart: oldHistory)
+        XCTAssertEqual(result.streak, 31)
+        XCTAssertEqual(result.bestRecordedStreak, 31)
+        XCTAssertEqual(result.rolling30DayBestStreak, 30)
+    }
+
+    /// Out-of-range stamps are rejected before they can be bucketed into the window.
+    func testH30_malformedTimestampsDoNotCredit() {
+        var start = FlintHistoryEvent(type: .started, session: "bad", at: todayNoon,
+                                      plannedEnd: todayNoon.addingTimeInterval(3600),
+                                      tier: "easy", source: "manual", name: "Focus")
+        start.at = Int64.max
+        start.plannedEnd = Int64.max
+        var terminal = FlintHistoryEvent(type: .completed, session: "bad", at: todayNoon)
+        terminal.at = Int64.max
+        let result = summarize([start, terminal], historyStart: ny.date(byAdding: .day, value: -60, to: today)!)
+        XCTAssertFalse(result.sessions.contains { $0.outcome == .completed })
+        XCTAssertEqual(result.streak, 0)
+        XCTAssertEqual(result.bestRecordedStreak, 0)
+    }
+
+    /// A reopened store re-derives the 30-day window without pruning the 31st retained day.
+    func testH30_windowSurvivesReopenWithoutPruningOlderDays() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let oldClock = ny.date(byAdding: .day, value: -60, to: todayNoon)!
+        _ = FlintHistoryStore(directory: directory, clock: { oldClock }, calendar: ny).read()
+
+        for dayOffset in -30...0 {
+            let dayNow = at(dayOffset: dayOffset, hour: 12)
+            let writer = FlintHistoryStore(directory: directory, clock: { dayNow }, calendar: ny)
+            XCTAssertTrue(writer.append(started(dayOffset: dayOffset, id: "window\(dayOffset)")))
+            XCTAssertTrue(writer.append(completed(dayOffset: dayOffset, id: "window\(dayOffset)")))
+        }
+
+        let snapshot = FlintHistoryStore(directory: directory, clock: { self.todayNoon }, calendar: ny).read()
+        let summary = FlintHistoryAggregator.summarize(snapshot, activeSessionID: nil,
+                                                       now: todayNoon, calendar: ny)
+        XCTAssertEqual(summary.streak, 31)
+        XCTAssertEqual(summary.bestRecordedStreak, 31)
+        XCTAssertEqual(summary.rolling30DayBestStreak, 30)
+        XCTAssertEqual(snapshot.events.filter { $0.type == .completed }.count, 31)
+    }
+
 }
 
 private extension Array {

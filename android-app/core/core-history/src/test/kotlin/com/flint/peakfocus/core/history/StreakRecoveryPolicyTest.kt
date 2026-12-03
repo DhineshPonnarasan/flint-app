@@ -181,7 +181,7 @@ class StreakRecoveryPolicyTest {
         assertEquals(1, FocusHistoryAggregator.summarize(snapshot, at(today, 18), ny, emptySet()).streak)
     }
 
-    @Test fun sixtyConsecutiveDaysExtendToSixtyOne() {
+    @Test fun sixtyOneConsecutiveDaysPreserveLifetimeBestAndCapRolling() {
         val first = today.minusDays(60)
         val events = (0..60).flatMap { offset ->
             val day = first.plusDays(offset.toLong())
@@ -205,5 +205,6 @@ class StreakRecoveryPolicyTest {
         val summary = FocusHistoryAggregator.summarize(snapshot, at(today, 18), ny, emptySet())
         assertEquals(61, summary.streak)
         assertEquals(61, summary.bestRecordedStreak)
+        assertEquals(30, summary.rolling30DayBestStreak)
     }
 }

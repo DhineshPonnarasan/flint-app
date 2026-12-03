@@ -71,19 +71,50 @@ public struct FlintHistorySummary: Sendable {
     public let sessions: [FlintHistorySessionSummary]
     public let days: [FlintHistoryDay]
     public let streak: Int
-    /// Longest consecutive completed-focus-day run retained since historyStart.
+    /// Longest consecutive completed/recovered-day run retained since historyStart.
     /// Derived only. UI must label it "Best recorded streak" — not an all-time claim.
+    /// This is deliberately not capped by `rolling30DayBestStreak`.
     public let bestRecordedStreak: Int
+    /// Longest consecutive completed/recovered-day run inside the rolling 30-local-day window.
+    /// A separate projection that must never replace or reduce `bestRecordedStreak`.
+    public let rolling30DayBestStreak: Int
     public var focusedSeconds: TimeInterval { days.compactMap(\.focusedSeconds).reduce(0, +) }
 
     public init(availability: FlintHistoryAvailability, sessions: [FlintHistorySessionSummary],
-                days: [FlintHistoryDay], streak: Int, bestRecordedStreak: Int = 0) {
+                days: [FlintHistoryDay], streak: Int, bestRecordedStreak: Int = 0,
+                rolling30DayBestStreak: Int = 0) {
         self.availability = availability; self.sessions = sessions; self.days = days
         self.streak = streak; self.bestRecordedStreak = bestRecordedStreak
+        self.rolling30DayBestStreak = rolling30DayBestStreak
     }
 }
 
 public enum FlintHistoryAggregator {
+    /// Derived streak calculation window: today plus the preceding 29 local days.
+    /// This is neither raw-event retention nor the Insights day strip; it only bounds
+    /// the day keys used for current/best streak and recovery continuity.
+    public static let streakHistoryWindowDays = 30
+
+    public static func streakWindowStart(today: Date, calendar: Calendar) -> Date? {
+        calendar.date(byAdding: .day, value: -(streakHistoryWindowDays - 1), to: today)
+    }
+
+    /// Retained history may be older; streak credit never reaches behind this rolling start.
+    public static func effectiveStreakHistoryStart(historyStart: Date?, today: Date,
+                                                   calendar: Calendar) -> Date? {
+        guard let historyStart, let windowStart = streakWindowStart(today: today, calendar: calendar) else {
+            return historyStart
+        }
+        return max(historyStart, windowStart)
+    }
+
+    private static func streakDaysInWindow(_ completedDays: Set<Date>, today: Date,
+                                           historyStart: Date?, calendar: Calendar) -> Set<Date> {
+        guard let start = effectiveStreakHistoryStart(historyStart: historyStart, today: today,
+                                                      calendar: calendar) else { return [] }
+        return Set(completedDays.filter { $0 >= start && $0 <= today })
+    }
+
     public static func summarize(_ snapshot: FlintHistorySnapshot, activeSessionID: String?,
                                  now: Date, calendar: Calendar = .current, dayCount: Int = 7) -> FlintHistorySummary {
         let sessions = sessionSummaries(snapshot.events, activeSessionID: activeSessionID, now: now)
@@ -119,29 +150,53 @@ public enum FlintHistoryAggregator {
             committedDay(for: $0.endedAt, timeZone: $0.recordedTimeZone, calendar: calendar)
         })
         // A successful recovery bridges exactly one missed day, so recovered days join the streak
-        // day set without inventing a completion. The bridge row's own recorded zone fixes its day.
-        let recoveredDays = StreakRecoveryPolicy.recoveredDays(
-            events: snapshot.events, historyStart: snapshot.historyStart, calendar: calendar)
-        let bearingDays = StreakRecoveryPolicy.streakDays(completed: recordedDays,
-                                                          recovered: recoveredDays)
-        // A completion recorded in a zone ahead of the device can name tomorrow. Anchor the
-        // current streak on tomorrow only when that day was actually recorded; corrupt or
-        // far-future recorded days are ignored so the usual today/yesterday grace still
-        // applies, and best streak keeps every distinct recorded day.
-        let referenceToday: Date = {
-            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: today),
-                  bearingDays.contains(tomorrow) else { return today }
-            return tomorrow
+        // day set without inventing a completion. Keep the full retained set for current/lifetime
+        // values; only the rolling projection clips it.
+        let recoveredDays = Set(StreakRecoveryPolicy.recoveredDays(
+            events: snapshot.events, historyStart: historyDay, calendar: calendar)
+            .filter { $0 >= (historyDay ?? .distantPast) && $0 <= today })
+        // Preserve PR-head recorded-zone anchoring: a completion stamped in a zone ahead of the
+        // device can name tomorrow. Only such a recorded day may anchor the current streak; an
+        // arbitrary future-dated row never credits either run.
+        let zoneAheadTomorrow: Date? = {
+            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) else { return nil }
+            let stamped = Set(sessions.filter {
+                $0.outcome == .completed && $0.recordedTimeZone != nil
+            }.compactMap {
+                committedDay(for: $0.endedAt, timeZone: $0.recordedTimeZone, calendar: calendar)
+            })
+            return stamped.contains(tomorrow) ? tomorrow : nil
         }()
-        let streak = currentStreak(completedDays: bearingDays, today: referenceToday,
-                                   historyStart: historyDay, calendar: calendar)
-        let best = max(streak, bestRecordedStreak(completedDays: bearingDays,
+        let referenceToday = zoneAheadTomorrow ?? today
+        var anchoredDays = recordedDays.union(recoveredDays)
+        if let tomorrow = zoneAheadTomorrow { anchoredDays.insert(tomorrow) }
+        if let historyDay {
+            anchoredDays = Set(anchoredDays.filter { $0 >= historyDay && $0 <= referenceToday })
+        } else {
+            anchoredDays = []
+        }
+        // The recorded-tomorrow anchor already moves the rolling window end to tomorrow, so its
+        // floor is tomorrow minus 29 local days (today minus 28). It still credits exactly 30
+        // days when the stored historyStart is older.
+        let rollingFloor = effectiveStreakHistoryStart(historyStart: historyDay, today: referenceToday,
+                                                        calendar: calendar)
+        let rollingDays = Set(anchoredDays.filter {
+            guard let rollingFloor else { return false }
+            return $0 >= rollingFloor && $0 <= referenceToday
+        })
+        let streak = streakFromAnchor(completedDays: anchoredDays, today: referenceToday,
+                                      floor: historyDay, calendar: calendar)
+        let best = max(streak, bestRecordedStreak(completedDays: anchoredDays,
                                                   historyStart: historyDay, calendar: calendar))
+        let rollingBest = min(streakHistoryWindowDays,
+                              bestRecordedStreak(completedDays: rollingDays,
+                                                 historyStart: rollingFloor, calendar: calendar))
         for index in days.indices {
             days[index].recovered = recoveredDays.contains(days[index].start)
         }
         return .init(availability: snapshot.availability, sessions: sessions, days: days,
-                     streak: streak, bestRecordedStreak: best)
+                     streak: streak, bestRecordedStreak: best,
+                     rolling30DayBestStreak: rollingBest)
     }
 
     /// Current streak: consecutive completed local days ending today, or yesterday when today
@@ -166,19 +221,44 @@ public enum FlintHistoryAggregator {
         return calendar.date(from: components)
     }
 
-    public static func currentStreak(completedDays: Set<Date>, today: Date, historyStart: Date?,
-                                     calendar: Calendar) -> Int {
-        guard let historyStart else { return 0 }
-        var cursor: Date? = completedDays.contains(today) ? today : calendar.date(byAdding: .day, value: -1, to: today)
+    private static func streakFromAnchor(completedDays: Set<Date>, today: Date, floor: Date?,
+                                         calendar: Calendar) -> Int {
+        guard let floor else { return 0 }
+        var cursor: Date? = completedDays.contains(today)
+            ? today
+            : calendar.date(byAdding: .day, value: -1, to: today)
         var streak = 0
-        while let day = cursor, day >= historyStart, completedDays.contains(day) {
+        while let day = cursor, day >= floor, completedDays.contains(day) {
             streak += 1
             cursor = calendar.date(byAdding: .day, value: -1, to: day)
         }
         return streak
     }
 
-    /// Longest consecutive completed-day run retained since historyStart.
+    /// Current streak: the user's active run of consecutive completed/recovered local days,
+    /// ending today, or yesterday when today has no completion. Days before historyStart break
+    /// the run; future-dated days never credit. This intentionally has no 30-day cap — that cap
+    /// belongs only to `rolling30DayBestStreak`.
+    public static func currentStreak(completedDays: Set<Date>, today: Date, historyStart: Date?,
+                                     calendar: Calendar) -> Int {
+        guard let historyStart else { return 0 }
+        let eligible = Set(completedDays.filter { $0 >= historyStart && $0 <= today })
+        return streakFromAnchor(completedDays: eligible, today: today,
+                                floor: historyStart, calendar: calendar)
+    }
+
+    /// Longest consecutive completed/recovered-day run inside the rolling 30-local-day window.
+    /// Retained events outside the window remain readable but do not extend this projection.
+    public static func rolling30DayBestStreak(completedDays: Set<Date>, today: Date,
+                                              historyStart: Date?, calendar: Calendar) -> Int {
+        let eligible = streakDaysInWindow(completedDays, today: today,
+                                          historyStart: historyStart, calendar: calendar)
+        return min(streakHistoryWindowDays,
+                   bestRecordedStreak(completedDays: eligible, historyStart: historyStart,
+                                      calendar: calendar))
+    }
+
+    /// Longest consecutive completed/recovered-day run retained since historyStart.
     public static func bestRecordedStreak(completedDays: Set<Date>, historyStart: Date?,
                                           calendar: Calendar) -> Int {
         guard let historyStart else { return 0 }

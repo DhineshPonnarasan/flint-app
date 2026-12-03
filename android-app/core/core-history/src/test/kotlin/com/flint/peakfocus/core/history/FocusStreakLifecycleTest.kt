@@ -342,13 +342,135 @@ class FocusStreakLifecycleTest {
         assertEquals(3, FocusHistoryAggregator.currentStreak(days, today, historyStart))
         assertEquals(2, FocusHistoryAggregator.currentStreak(days - today, today, historyStart))
         assertEquals(0, FocusHistoryAggregator.currentStreak(setOf(today.minusDays(3)), today, historyStart))
+        assertEquals(3, FocusHistoryAggregator.rolling30DayBestStreak(days, today, historyStart))
         assertEquals(3, FocusHistoryAggregator.bestRecordedStreak(days, historyStart))
         assertEquals(
             3,
-            FocusHistoryAggregator.bestRecordedStreak(
+            FocusHistoryAggregator.rolling30DayBestStreak(
                 days + today.minusDays(10) + today.minusDays(9) + today.minusDays(8),
+                today,
                 historyStart,
             ),
         )
+    }
+
+    /** Day -29 is the oldest rolling-best day; -30 and older still count toward lifetime best. */
+    @Test fun H29_day29IsInsideRollingWindowButLifetimeBestRemains() {
+        assertEquals(today.minusDays(29), FocusHistoryAggregator.streakWindowStart(today))
+        assertEquals(
+            today.minusDays(29),
+            FocusHistoryAggregator.effectiveStreakHistoryStart(historyStart, today),
+        )
+        val windowDays = (-30L..0L).map { today.plusDays(it) }.toSet() + today.minusDays(31)
+        assertEquals(31, FocusHistoryAggregator.currentStreak(windowDays, today, historyStart))
+        assertEquals(30, FocusHistoryAggregator.rolling30DayBestStreak(windowDays, today, historyStart))
+        assertEquals(31, FocusHistoryAggregator.bestRecordedStreak(windowDays, historyStart))
+        assertEquals(
+            0,
+            FocusHistoryAggregator.rolling30DayBestStreak(setOf(today.minusDays(30)), today, historyStart),
+        )
+        assertEquals(
+            0,
+            FocusHistoryAggregator.rolling30DayBestStreak(setOf(today.minusDays(31)), today, historyStart),
+        )
+        assertEquals(1, FocusHistoryAggregator.bestRecordedStreak(setOf(today.minusDays(30)), historyStart))
+        assertEquals(0, FocusHistoryAggregator.bestRecordedStreak(setOf(today.minusDays(31)), historyStart))
+    }
+
+    /** The rolling projection caps at 30 while current and lifetime best keep the full run. */
+    @Test fun H31_lifetimeBestRetainsHistoryWhileRollingBestCapsAtThirtyDays() {
+        val oldHistory = today.minusDays(60).atStartOfDay(zone).toInstant().toEpochMilli()
+        val result = summarize(completedDays(*(-31L..0L).toList().toLongArray()), historyStartMs = oldHistory)
+        assertEquals(32, result.streak)
+        assertEquals(32, result.bestRecordedStreak)
+        assertEquals(30, result.rolling30DayBestStreak)
+        assertEquals(32, result.sessions.count { it.outcome == SessionOutcome.COMPLETED })
+    }
+
+    /** The rolling start is derived in the current zone, so rebucketing can cross the boundary. */
+    @Test fun H30_timezoneChangeMovesCompletionAcrossWindowBoundary() {
+        val tokyo = ZoneId.of("Asia/Tokyo")
+        val startMs = LocalDateTime.parse("2026-09-29T01:00:00").atZone(zone).toInstant().toEpochMilli()
+        val events = listOf(
+            HistoryEvent(
+                type = HistoryEventType.STARTED.wireName, session = "boundary", at = startMs, tz = zone.id,
+                plannedEnd = startMs + hour, tier = "easy", source = "manual", name = "Focus",
+            ),
+            HistoryEvent(
+                type = HistoryEventType.COMPLETED.wireName, session = "boundary",
+                at = startMs + hour, tz = zone.id,
+            ),
+        )
+        val oldHistory = LocalDate.of(2026, 8, 1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val inNy = summarize(events, historyStartMs = oldHistory, inZone = zone)
+        val inTokyo = summarize(events, historyStartMs = oldHistory, inZone = tokyo)
+        assertEquals(1, inNy.bestRecordedStreak) // NY 09-29 is today-29.
+        assertEquals(1, inNy.rolling30DayBestStreak)
+        assertEquals(1, inTokyo.bestRecordedStreak) // Same instant is Tokyo 09-29, today-30 there; lifetime keeps it.
+        assertEquals(0, inTokyo.rolling30DayBestStreak)
+    }
+
+    /** Calendar-day addition keeps all 30 days across the 2026-11-01 fall-back. */
+    @Test fun H30_dstFallBackDayStaysInsideThirtyLocalDays() {
+        val fall = ZoneId.of("America/New_York")
+        val fallToday = LocalDate.of(2026, 11, 2)
+        val events = (0..29).flatMap { index ->
+            val day = fallToday.minusDays(29L - index.toLong())
+            val id = "fall-window-$index"
+            listOf(
+                HistoryEvent(
+                    type = HistoryEventType.STARTED.wireName, session = id,
+                    at = day.atTime(9, 0).atZone(fall).toInstant().toEpochMilli(), tz = fall.id,
+                    plannedEnd = day.atTime(10, 0).atZone(fall).toInstant().toEpochMilli(),
+                    tier = "easy", source = "manual", name = "Focus",
+                ),
+                HistoryEvent(
+                    type = HistoryEventType.COMPLETED.wireName, session = id,
+                    at = day.atTime(10, 0).atZone(fall).toInstant().toEpochMilli(), tz = fall.id,
+                ),
+            )
+        }
+        val history = fallToday.minusDays(60).atStartOfDay(fall).toInstant().toEpochMilli()
+        val now = fallToday.atTime(12, 0).atZone(fall).toInstant().toEpochMilli()
+        val result = FocusHistoryAggregator.summarize(HistorySnapshot(events, history, true), now, fall, emptySet())
+        assertEquals(30, result.streak)
+        assertEquals(30, result.bestRecordedStreak)
+        assertEquals(30, result.rolling30DayBestStreak)
+    }
+
+    /** Only one recorded-zone-ahead day may anchor the run; further future days never credit. */
+    @Test fun H30_futureDatedCompletionDoesNotCreditBeyondRecordedTomorrow() {
+        val oldHistory = today.minusDays(60).atStartOfDay(zone).toInstant().toEpochMilli()
+        val beyond = summarize(completedDays(2), historyStartMs = oldHistory)
+        assertEquals(SessionOutcome.COMPLETED, beyond.sessions.single().outcome)
+        assertEquals(0, beyond.streak)
+        assertEquals(0, beyond.bestRecordedStreak)
+        assertEquals(0, beyond.rolling30DayBestStreak)
+
+        val throughTomorrow = summarize(completedDays(1, 2), historyStartMs = oldHistory)
+        assertEquals(1, throughTomorrow.streak)
+        assertEquals(1, throughTomorrow.bestRecordedStreak)
+        assertEquals(1, throughTomorrow.rolling30DayBestStreak)
+    }
+
+    /** Out-of-range stamps are rejected before they can be bucketed into the window. */
+    @Test fun H30_malformedTimestampsDoNotCredit() {
+        val events = listOf(
+            HistoryEvent(
+                type = HistoryEventType.STARTED.wireName, session = "bad", at = Long.MAX_VALUE, tz = zone.id,
+                plannedEnd = Long.MAX_VALUE, tier = "easy", source = "manual", name = "Focus",
+            ),
+            HistoryEvent(
+                type = HistoryEventType.COMPLETED.wireName, session = "bad",
+                at = Long.MAX_VALUE, tz = zone.id,
+            ),
+        )
+        val result = summarize(
+            events,
+            historyStartMs = today.minusDays(60).atStartOfDay(zone).toInstant().toEpochMilli(),
+        )
+        assertTrue(result.sessions.none { it.outcome == SessionOutcome.COMPLETED })
+        assertEquals(0, result.streak)
+        assertEquals(0, result.bestRecordedStreak)
     }
 }

@@ -56,11 +56,18 @@ data class FocusSummary(
     /** Owner outbox retention lost events; existing intervals/counts are never backfilled. */
     val lifecycleEventsMissing: Boolean = false,
     /**
-     * Longest consecutive completed-focus-day run in retained history since [historyStart].
+     * Longest consecutive completed/recovered-day run in retained history since [historyStart].
      * Derived only — never a separate persisted counter. Label UI as "Best recorded streak"
-     * because retention/historyStart mean this is not an all-time claim.
+     * because retention/historyStart mean this is not an all-time claim. This is deliberately
+     * not capped by [rolling30DayBestStreak].
      */
     val bestRecordedStreak: Int = 0,
+    /**
+     * Longest consecutive completed/recovered-day run inside the rolling 30-local-day window.
+     * This is a separate projection for surfaces that need a recent best; it must never replace
+     * or reduce [bestRecordedStreak].
+     */
+    val rolling30DayBestStreak: Int = 0,
     /**
      * True when a pruned-history checkpoint exists but failed integrity verification. The value
      * above is then only the retained-history best and the UI must say so.
@@ -69,6 +76,34 @@ data class FocusSummary(
 )
 
 object FocusHistoryAggregator {
+    /**
+     * Derived streak calculation window: today plus the preceding 29 local days.
+     * Raw events outside this window remain readable; they simply cannot extend continuity.
+     */
+    const val STREAK_HISTORY_WINDOW_DAYS = 30
+
+    fun streakWindowStart(today: LocalDate): LocalDate =
+        today.minusDays(STREAK_HISTORY_WINDOW_DAYS - 1L)
+
+    /** Retained history may be older; streak credit never reaches behind this rolling start. */
+    fun effectiveStreakHistoryStart(historyStart: LocalDate, today: LocalDate): LocalDate =
+        maxOf(historyStart, streakWindowStart(today))
+
+    private fun daysBetween(
+        days: Set<LocalDate>,
+        historyStart: LocalDate,
+        through: LocalDate,
+    ): Set<LocalDate> = days.filterTo(mutableSetOf()) { it in historyStart..through }
+
+    private fun daysInRollingWindow(
+        days: Set<LocalDate>,
+        today: LocalDate,
+        historyStart: LocalDate,
+    ): Set<LocalDate> {
+        val start = effectiveStreakHistoryStart(historyStart, today)
+        return days.filterTo(mutableSetOf()) { it in start..today }
+    }
+
     fun summarize(
         snapshot: HistorySnapshot,
         now: Long,
@@ -109,8 +144,10 @@ object FocusHistoryAggregator {
             .groupingBy { date(it.end, zone) }.eachCount()
         val today = date(now, zone)
         // Recovery bridges are separate events; they contribute a recovered day, never a
-        // fabricated completed session or chart completion.
+        // fabricated completed session or chart completion. Raw recovered days stay available
+        // for the lifetime current/best values; only the rolling projection clips them.
         val recovered = StreakRecoveryPolicy.recoveredDays(snapshot.events, zone, startDate)
+            .filterTo(mutableSetOf()) { it <= today.plusDays(1) }
         val days = generateSequence(from) { it.plusDays(1) }.takeWhile { it <= through }.map { day ->
             if (day < startDate) FocusDay(day, null) else FocusDay(
                 day, if (sessions.any { it.uncertainGaps.isNotEmpty() }) FocusHistoryBounds.lowerBound(sessions,
@@ -125,31 +162,48 @@ object FocusHistoryAggregator {
         // Streak attribution uses the civil day recorded on each terminal event. A completion
         // recorded in a zone ahead of the device can name tomorrow, so the current streak
         // anchors on tomorrow only when that day was actually recorded; corrupt or far-future
-        // recorded days are ignored and the usual today/yesterday grace still applies. Best
-        // streak keeps every distinct recorded day, and chart counts above stay device-local.
+        // recorded days are ignored and the usual today/yesterday grace still applies. The
+        // current and lifetime best runs are not clipped by the rolling best-streak window.
         val recordedDays = sessions.asSequence()
             .filter { it.outcome == SessionOutcome.COMPLETED }
             .map { session -> recordedDay(session, zone) }
             .toSet()
-        val streakDays = recordedDays + recovered
         val tomorrow = today.plusDays(1)
-        val referenceToday = if (tomorrow in streakDays) tomorrow else today
+        val referenceToday = if (tomorrow in recordedDays || tomorrow in recovered) tomorrow else today
+        val lifetimeDays = daysBetween(recordedDays + recovered, startDate, referenceToday)
+        val rollingWindowStart = effectiveStreakHistoryStart(startDate, referenceToday)
+        val rollingDays = daysInRollingWindow(lifetimeDays, referenceToday, startDate)
+        // The compaction checkpoint can carry a longer run than the retained rows. It extends
+        // both the lifetime value and a still-open current run, but never the rolling closed best.
         val streak = HistoryBestStreak.currentStreak(
-            streakDays, referenceToday, startDate, snapshot.bestCheckpoint,
+            lifetimeDays, referenceToday, startDate, snapshot.bestCheckpoint,
         )
         val best = maxOf(
             streak,
-            bestRecordedStreak(streakDays, startDate),
-            snapshot.bestCheckpoint.bestWith(streakDays, startDate),
+            HistoryBestStreak.bestRun(lifetimeDays, startDate),
+            snapshot.bestCheckpoint.bestWith(lifetimeDays, startDate),
         )
-        return FocusSummary(availability, sessions, days, streak, bestRecordedStreak = best,
-            bestCheckpointUnverified = snapshot.bestCheckpointUnverified)
+        val rollingBest = minOf(
+            STREAK_HISTORY_WINDOW_DAYS,
+            maxOf(
+                HistoryBestStreak.bestRun(rollingDays, rollingWindowStart),
+                snapshot.bestCheckpoint.windowedBestWith(rollingDays, rollingWindowStart),
+            ),
+        )
+        return FocusSummary(
+            availability, sessions, days, streak,
+            bestRecordedStreak = best,
+            rolling30DayBestStreak = rollingBest,
+            bestCheckpointUnverified = snapshot.bestCheckpointUnverified,
+        )
     }
 
     /**
-     * Current streak: consecutive completed local days ending today, or yesterday when today
-     * has no completion. Zero when neither today nor yesterday is completed. Days before
-     * [historyStart] break the run. Multiple completions on one day count once.
+     * Current streak: the user's active run of consecutive completed/recovered local days,
+     * ending today, or yesterday when today has no completion. Zero when neither today nor
+     * yesterday is completed. Days before [historyStart] break the run; future-dated days never
+     * credit. This intentionally has no 30-day cap — that cap belongs only to
+     * [rolling30DayBestStreak].
      *
      * Completed days are the civil dates recorded on each session's terminal event (`tz`), not
      * the device's current zone, so changing the device zone cannot move a completion to a
@@ -158,30 +212,31 @@ object FocusHistoryAggregator {
      * recorded; other recorded days are never rewritten.
      */
     fun currentStreak(completedDays: Set<LocalDate>, today: LocalDate, historyStart: LocalDate): Int {
-        var cursor = if (today in completedDays) today else today.minusDays(1)
+        val eligible = daysBetween(completedDays, historyStart, today)
+        var cursor = if (today in eligible) today else today.minusDays(1)
         var streak = 0
-        while (cursor >= historyStart && cursor in completedDays) {
+        while (cursor in eligible) {
             streak++
             cursor = cursor.minusDays(1)
         }
         return streak
     }
 
-    /** Longest consecutive completed-day run retained since [historyStart]. */
-    fun bestRecordedStreak(completedDays: Set<LocalDate>, historyStart: LocalDate): Int {
-        val sorted = completedDays.filter { it >= historyStart }.sorted()
-        if (sorted.isEmpty()) return 0
-        var best = 1
-        var run = 1
-        for (index in 1 until sorted.size) {
-            if (sorted[index] == sorted[index - 1].plusDays(1)) {
-                run++
-                best = maxOf(best, run)
-            } else {
-                run = 1
-            }
-        }
-        return best
+    /** Longest consecutive completed/recovered-day run since [historyStart]. */
+    fun bestRecordedStreak(completedDays: Set<LocalDate>, historyStart: LocalDate): Int =
+        HistoryBestStreak.bestRun(completedDays, historyStart)
+
+    /** Longest consecutive completed/recovered-day run inside the rolling 30-local-day window. */
+    fun rolling30DayBestStreak(
+        completedDays: Set<LocalDate>,
+        today: LocalDate,
+        historyStart: LocalDate,
+    ): Int {
+        val windowStart = effectiveStreakHistoryStart(historyStart, today)
+        return minOf(
+            STREAK_HISTORY_WINDOW_DAYS,
+            HistoryBestStreak.bestRun(daysInRollingWindow(completedDays, today, historyStart), windowStart),
+        )
     }
 
     fun sessions(events: List<HistoryEvent>, now: Long, activeSessionIds: Set<String>): List<FocusSession> {

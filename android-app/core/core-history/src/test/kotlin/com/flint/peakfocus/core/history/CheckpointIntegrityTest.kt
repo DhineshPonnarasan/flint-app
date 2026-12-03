@@ -82,7 +82,9 @@ class CheckpointIntegrityTest {
         assertEquals(70, store.snapshots.value.bestCheckpoint.bestRunDays)
         assertFalse(store.snapshots.value.bestCheckpointUnverified)
         val summary = FocusHistoryAggregator.summarize(store.snapshots.value, at(today, 18), zone, emptySet())
+        // The checkpoint keeps the full authenticated run; lifetime best stays lifetime.
         assertEquals(70, summary.bestRecordedStreak)
+        assertEquals(30, summary.rolling30DayBestStreak)
     }
 
     @Test fun plausibleEditedValueIsRejected() = runBlocking {
@@ -97,6 +99,7 @@ class CheckpointIntegrityTest {
         assertEquals(0, reopened.snapshots.value.bestCheckpoint.bestRunDays)
         val summary = FocusHistoryAggregator.summarize(reopened.snapshots.value, at(today, 18), zone, emptySet())
         assertEquals("only retained history may be claimed", 10, summary.bestRecordedStreak)
+        assertEquals(10, summary.rolling30DayBestStreak)
     }
 
     @Test fun checksumMismatchIsRejected() = runBlocking {

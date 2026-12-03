@@ -323,6 +323,7 @@ class StreakRecoveryDeviceFixtureTest {
         val summary = FocusHistoryAggregator.summarize(history.snapshots.value, now, zone, emptySet())
         assertEquals(61, summary.streak)
         assertEquals(61, summary.bestRecordedStreak)
+        assertEquals(30, summary.rolling30DayBestStreak)
     }
 
     // MARK: - M1 watcher bind seeding (Phase 20)

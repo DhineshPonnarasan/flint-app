@@ -94,8 +94,10 @@ class HistoryBestStreakRetentionTest {
         store.load()
 
         assertEquals(30, store.snapshots.value.events.count { it.type == "started" })
-        assertEquals(120, summary(store).bestRecordedStreak)
-        assertEquals("current streak continues across the boundary", 120, summary(store).streak)
+        val s = summary(store)
+        assertEquals(120, s.bestRecordedStreak)
+        assertEquals(30, s.rolling30DayBestStreak)
+        assertEquals("current streak continues across the boundary", 120, s.streak)
     }
 
     @Test fun threeHundredSixtyFiveConsecutiveDaysSurviveCompaction() = runBlocking {
@@ -105,8 +107,10 @@ class HistoryBestStreakRetentionTest {
         val store = store(dir, clock, retentionDays = 30)
         store.load()
 
-        assertEquals(365, summary(store).bestRecordedStreak)
-        assertEquals(365, summary(store).streak)
+        val s = summary(store)
+        assertEquals(365, s.bestRecordedStreak)
+        assertEquals(30, s.rolling30DayBestStreak)
+        assertEquals(365, s.streak)
     }
 
     @Test fun moreThanFourHundredDaysSurviveOrdinaryAgeRetention() = runBlocking {
@@ -118,8 +122,10 @@ class HistoryBestStreakRetentionTest {
         store.load()
 
         assertEquals(400, store.snapshots.value.events.count { it.type == "started" })
-        assertEquals(420, summary(store).bestRecordedStreak)
-        assertEquals(420, summary(store).streak)
+        val s = summary(store)
+        assertEquals(420, s.bestRecordedStreak)
+        assertEquals(30, s.rolling30DayBestStreak)
+        assertEquals(420, s.streak)
     }
 
     @Test fun sixtyCompactedPlusTenContiguousRetainedIsSeventy() = runBlocking {
@@ -130,7 +136,10 @@ class HistoryBestStreakRetentionTest {
         store.load()
 
         assertEquals(10, store.snapshots.value.events.count { it.type == "started" })
-        assertEquals(70, summary(store).bestRecordedStreak)
+        val s = summary(store)
+        assertEquals(70, s.bestRecordedStreak)
+        assertEquals(30, s.rolling30DayBestStreak)
+        assertEquals(70, s.streak)
         val checkpoint = store.snapshots.value.bestCheckpoint
         assertEquals(60, checkpoint.tailDays)
         assertTrue(checkpoint.bestRunDays <= 70)
@@ -152,8 +161,10 @@ class HistoryBestStreakRetentionTest {
         val store = store(dir, clock, retentionDays = 10)
         store.load()
 
-        assertEquals("the bridged day is part of the run", 70, summary(store).bestRecordedStreak)
-        assertEquals(70, summary(store).streak)
+        val s = summary(store)
+        assertEquals("the bridged day is part of the lifetime run", 70, s.bestRecordedStreak)
+        assertEquals(30, s.rolling30DayBestStreak)
+        assertEquals(70, s.streak)
     }
 
     @Test fun sameDayDuplicatesDoNotInflateTheCheckpoint() = runBlocking {
@@ -184,11 +195,12 @@ class HistoryBestStreakRetentionTest {
         store.load()
         assertEquals(firstBest, summary(store).bestRecordedStreak)
         assertEquals(firstCount, store.snapshots.value.events.size)
+        // The visible best is window-capped, but the checkpoint may retain the longer proven run.
         assertTrue(
             "checkpoint must never exceed the proven best",
-            store.snapshots.value.bestCheckpoint.bestRunDays <= firstBest,
+            store.snapshots.value.bestCheckpoint.bestRunDays <= 70,
         )
-        assertTrue(store.snapshots.value.bestCheckpoint.tailDays <= firstBest)
+        assertTrue(store.snapshots.value.bestCheckpoint.tailDays <= 70)
     }
 
     @Test fun interruptedCompactionLeavesHistoryAndBestIntact() = runBlocking {
@@ -210,13 +222,17 @@ class HistoryBestStreakRetentionTest {
         // Nothing was pruned, and the derived best still covers the full history.
         val unpruned = store(dir, clock, retentionDays = 10)
         unpruned.load()
-        assertEquals(70, summary(unpruned).bestRecordedStreak)
+        val su = summary(unpruned)
+        assertEquals(70, su.bestRecordedStreak)
+        assertEquals(30, su.rolling30DayBestStreak)
 
         // A later compaction completes and keeps the same best.
         assertTrue(unpruned.compact())
         unpruned.load()
         assertEquals(10, unpruned.snapshots.value.events.count { it.type == "started" })
-        assertEquals(70, summary(unpruned).bestRecordedStreak)
+        val sc = summary(unpruned)
+        assertEquals(70, sc.bestRecordedStreak)
+        assertEquals(30, sc.rolling30DayBestStreak)
     }
 
     @Test fun corruptCheckpointCannotInflateBest() = runBlocking {
@@ -247,12 +263,16 @@ class HistoryBestStreakRetentionTest {
         val clock = clockAt()
         val store = store(dir, clock, retentionDays = 10)
         store.load()
-        assertEquals(70, summary(store).bestRecordedStreak)
+        val before = summary(store)
+        assertEquals(70, before.bestRecordedStreak)
+        assertEquals(30, before.rolling30DayBestStreak)
 
         assertTrue(store.clear(emptySet()))
         store.load()
-        assertEquals(0, summary(store).bestRecordedStreak)
-        assertEquals(0, summary(store).streak)
+        val after = summary(store)
+        assertEquals(0, after.bestRecordedStreak)
+        assertEquals(0, after.rolling30DayBestStreak)
+        assertEquals(0, after.streak)
     }
 
     @Test fun bestComesFromTheCheckpointWhenTheRunEndedDaysAgo() = runBlocking {
@@ -266,7 +286,9 @@ class HistoryBestStreakRetentionTest {
 
         val result = summary(store)
         assertEquals(0, result.streak)
+        // Lifetime best preserves the 70-day run; rolling best only sees the 27 days inside the window.
         assertEquals(70, result.bestRecordedStreak)
+        assertEquals(27, result.rolling30DayBestStreak)
     }
 
     @Test fun twoSequentialCompactionsContinueTheRun() = runBlocking {
@@ -275,7 +297,9 @@ class HistoryBestStreakRetentionTest {
         val clock = clockAt()
         val store = store(dir, clock, retentionDays = 10)
         store.load()
-        assertEquals(70, summary(store).bestRecordedStreak)
+        val initial = summary(store)
+        assertEquals(70, initial.bestRecordedStreak)
+        assertEquals(30, initial.rolling30DayBestStreak)
 
         // A new day extends the same run after one boundary has already moved.
         val tomorrow = today.plusDays(1)
@@ -294,6 +318,7 @@ class HistoryBestStreakRetentionTest {
         val result = summary(store, now = at(tomorrow, 18))
         assertEquals("the run continues across two compaction boundaries", 71, result.streak)
         assertEquals(71, result.bestRecordedStreak)
+        assertEquals(30, result.rolling30DayBestStreak)
     }
 
     @Test fun interruptedClearDoesNotRestoreTheBest() = runBlocking {
@@ -310,14 +335,18 @@ class HistoryBestStreakRetentionTest {
             zone = { zone },
         )
         store.load()
-        assertEquals(70, summary(store).bestRecordedStreak)
+        val before = summary(store)
+        assertEquals(70, before.bestRecordedStreak)
+        assertEquals(30, before.rolling30DayBestStreak)
 
         // The clear intent is durable but the final metadata write never ran.
         assertFalse(store.clear(emptySet()))
         val recovered = store(dir, clock, retentionDays = 10)
         recovered.load()
-        assertEquals("a completed clear must not leave a best behind", 0, summary(recovered).bestRecordedStreak)
-        assertEquals(0, summary(recovered).streak)
+        val after = summary(recovered)
+        assertEquals("a completed clear must not leave a best behind", 0, after.bestRecordedStreak)
+        assertEquals(0, after.rolling30DayBestStreak)
+        assertEquals(0, after.streak)
     }
 
     @Test fun corruptMetadataWithTruncatedJsonIsQuarantined() = runBlocking {
@@ -354,13 +383,17 @@ class HistoryBestStreakRetentionTest {
         }
         // The checkpoint must not exist without the pruned history it describes.
         assertEquals(140, store.snapshots.value.events.size)
-        assertEquals(70, summary(store).bestRecordedStreak)
+        val before = summary(store)
+        assertEquals(70, before.bestRecordedStreak)
+        assertEquals(30, before.rolling30DayBestStreak)
 
         // A later load compacts normally and keeps the same best.
         val reopened = store(dir, clock, retentionDays = 10)
         reopened.load()
         assertEquals(10, reopened.snapshots.value.events.count { it.type == "started" })
-        assertEquals(70, summary(reopened).bestRecordedStreak)
+        val after = summary(reopened)
+        assertEquals(70, after.bestRecordedStreak)
+        assertEquals(30, after.rolling30DayBestStreak)
     }
 
     /** Small helper so the test does not depend on the store's private quarantine layout. */

@@ -22,22 +22,54 @@ data class BestStreakCheckpoint(
     val tailEndDay: Long? = null,
 ) {
     /**
-     * Best run visible with this checkpoint: the closed floor, or the open tail joined to the
-     * run that starts at the oldest retained streak day.
+     * Lifetime best visible with this checkpoint: the closed historical best, or the open tail
+     * joined to the run that starts at the oldest retained streak day.
+     *
+     * Only days on or after [historyStart] are creditable. A tail that reaches behind
+     * [historyStart] is clipped. Unlike [windowedBestWith], the closed [bestRunDays] value is
+     * intentionally retained because this is the longest recorded run, not a 30-day projection.
      */
     fun bestWith(days: Set<LocalDate>, historyStart: LocalDate): Int {
-        if (bestRunDays <= 0 && tailDays <= 0) return 0
-        val tailEnd = tailEndDay ?: return bestRunDays
-        val oldest = days.asSequence().filter { it >= historyStart }.minOrNull()
-            ?: return bestRunDays
-        if (tailEnd + 1 != oldest.toEpochDay()) return bestRunDays
+        val retained = days.filterTo(mutableSetOf()) { it >= historyStart }
+        val retainedBest = HistoryBestStreak.bestRun(retained, historyStart)
+        if (bestRunDays <= 0 && tailDays <= 0) return retainedBest
+        val tailEnd = tailEndDay ?: return maxOf(retainedBest, bestRunDays)
+        val oldest = retained.minOrNull() ?: return maxOf(retainedBest, bestRunDays)
+        if (tailEnd + 1 != oldest.toEpochDay()) return maxOf(retainedBest, bestRunDays)
+        return maxOf(retainedBest, joinedTailRun(tailEnd, tailDays, oldest, retained, historyStart))
+    }
+
+    /**
+     * Best run inside a rolling calculation window. The closed [bestRunDays] value has no stored
+     * date, so it cannot be attributed to this window; only retained days and the open tail are
+     * eligible. A tail crossing the window edge is clipped so older proof cannot inflate it.
+     */
+    fun windowedBestWith(days: Set<LocalDate>, windowStart: LocalDate): Int {
+        val windowed = days.filterTo(mutableSetOf()) { it >= windowStart }
+        val retainedBest = HistoryBestStreak.bestRun(windowed, windowStart)
+        val tailEnd = tailEndDay ?: return retainedBest
+        val oldest = windowed.minOrNull() ?: return retainedBest
+        if (tailEnd + 1 != oldest.toEpochDay()) return retainedBest
+        return maxOf(retainedBest, joinedTailRun(tailEnd, tailDays, oldest, windowed, windowStart))
+    }
+
+    private fun joinedTailRun(
+        tailEnd: Long,
+        tailDays: Int,
+        oldest: LocalDate,
+        days: Set<LocalDate>,
+        historyStart: LocalDate,
+    ): Int {
+        val tailStart = tailEnd - tailDays + 1
+        val creditableTail = (tailEnd - maxOf(historyStart.toEpochDay(), tailStart) + 1)
+            .coerceIn(0L, tailDays.toLong()).toInt()
         var head = 0
         var cursor = oldest
         while (cursor >= historyStart && cursor in days) {
             head++
             cursor = cursor.plusDays(1)
         }
-        return maxOf(bestRunDays, tailDays + head)
+        return creditableTail + head
     }
 }
 
@@ -77,7 +109,11 @@ object HistoryBestStreak {
         }
         val tailEnd = checkpoint.tailEndDay
         if (streak > 0 && tailEnd != null && tailEnd == cursor.toEpochDay()) {
-            streak += checkpoint.tailDays
+            // The open tail may reach behind the rolling window; only in-window days count.
+            val tailStart = tailEnd - checkpoint.tailDays + 1
+            val creditableTail = (tailEnd - maxOf(historyStart.toEpochDay(), tailStart) + 1)
+                .coerceIn(0L, checkpoint.tailDays.toLong()).toInt()
+            streak += creditableTail
         }
         return streak
     }

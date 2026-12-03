@@ -449,4 +449,105 @@ class StreakRecoveryCommitterTest {
         assertEquals(listOf("legit-restart"), reopened.recoveredIds())
         assertEquals(now, reopened.snapshots.value.recoveryFloorAt)
     }
+
+    /** A durable, policy-shaped bridge row used to arm the cooldown without a committer call. */
+    private fun seededRecovery(atMs: Long, id: String): HistoryEvent {
+        val missed = today.minusDays(10).atStartOfDay(zone).toInstant().toEpochMilli()
+        return HistoryEvent(
+            id = id, type = StreakRecoveryPolicy.WIRE_TYPE, session = id, at = atMs, tz = zone.id,
+            plannedEnd = 40 * 60_000L, breakEnd = missed, recoveryEnd = 30 * 60_000L,
+            sessions = listOf("seed"), grant = id, source = fingerprint,
+            reason = StreakRecoveryPolicy.REASON, originRoute = StreakRecoveryPolicy.ORIGIN,
+        )
+    }
+
+    /** Commit must re-evaluate cooldown inside the store lock, using the store clock, not caller `now`. */
+    @Test fun commitReevaluatesCooldownUnderStoreLock() = runBlocking {
+        val boundary = at(today, 18)
+        val last = boundary - StreakRecoveryPolicy.COOLDOWN_MS
+        val dir = createTempDirectory("flint-locked-cooldown").toFile()
+        val clock = MutableClock(last - 40L * 24 * 60 * 60 * 1000, zone)
+        val store = FocusHistoryStore(directory = dir, clock = clock, zone = { zone })
+        store.load() // durable historyStart early enough to admit all later evidence
+        File(dir, "events.v1.jsonl").appendText(
+            HistoryCodec.encode(seededRecovery(last, "seeded")) + "\n",
+        )
+        clock.nowMs = boundary - 1
+        store.load()
+        seedCompleted(store, "a", today.minusDays(2), 30)
+        seedCompleted(store, "b", today, 40, grant = fingerprint)
+
+        val result = StreakRecoveryCommitter.tryCommit(
+            store,
+            now = boundary + 2L * 24 * 60 * 60 * 1000,
+            zone = zone,
+            recoveryId = "must-not-commit",
+            protection = protection(),
+        )
+        assertEquals(
+            "token_cooldown",
+            (result as? StreakRecoveryCommitter.Result.Rejected)?.reason,
+        )
+        assertEquals(listOf("seeded"), store.recoveredIds())
+    }
+
+    /** Exact store-clock boundary succeeds even when the caller's `now` is still stale. */
+    @Test fun commitAtExactCooldownBoundaryUsesStoreClock() = runBlocking {
+        val boundary = at(today, 18)
+        val last = boundary - StreakRecoveryPolicy.COOLDOWN_MS
+        val dir = createTempDirectory("flint-boundary-commit").toFile()
+        val clock = MutableClock(last - 40L * 24 * 60 * 60 * 1000, zone)
+        val store = FocusHistoryStore(directory = dir, clock = clock, zone = { zone })
+        store.load()
+        File(dir, "events.v1.jsonl").appendText(
+            HistoryCodec.encode(seededRecovery(last, "seeded")) + "\n",
+        )
+        clock.nowMs = boundary
+        store.load()
+        seedCompleted(store, "a", today.minusDays(2), 30)
+        seedCompleted(store, "b", today, 40, grant = fingerprint)
+
+        val result = StreakRecoveryCommitter.tryCommit(
+            store,
+            now = boundary - 2L * 24 * 60 * 60 * 1000,
+            zone = zone,
+            recoveryId = "boundary-commit",
+            protection = protection(),
+        )
+        assertTrue("expected success, got $result", result is StreakRecoveryCommitter.Result.Success)
+        assertEquals(boundary, (result as StreakRecoveryCommitter.Result.Success).event.at)
+    }
+
+    /** Cooldown is reconstructed after reopen; a clock rollback never shortens it. */
+    @Test fun successSurvivesReopenAndClockRollbackDoesNotShortenCooldown() = runBlocking {
+        val boundary = at(today, 18)
+        val clock = MutableClock(boundary - 40L * 24 * 60 * 60 * 1000, zone)
+        val dir = createTempDirectory("flint-cooldown-persist").toFile()
+        val store = FocusHistoryStore(directory = dir, clock = clock, zone = { zone })
+        store.load()
+        clock.nowMs = boundary
+        seedCompleted(store, "a", today.minusDays(2), 30)
+        seedCompleted(store, "b", today, 40, grant = fingerprint)
+        assertTrue(StreakRecoveryCommitter.tryCommit(
+            store, zone = zone, recoveryId = "persist-cooldown", protection = protection(),
+        ) is StreakRecoveryCommitter.Result.Success)
+
+        val rolledBack = FocusHistoryStore(
+            directory = dir, clock = MutableClock(boundary - 1, zone), zone = { zone },
+        ).also { it.load() }
+        val events = rolledBack.snapshots.value.events
+        assertEquals(1, events.count { it.knownType == HistoryEventType.STREAK_RECOVERED })
+        assertEquals(boundary, StreakRecoveryPolicy.lastSuccessfulRecoveryAt(events))
+        assertEquals(boundary + StreakRecoveryPolicy.COOLDOWN_MS, StreakRecoveryPolicy.nextTokenAvailableAt(events))
+        assertFalse(StreakRecoveryPolicy.tokenAvailable(events, boundary - 1))
+
+        val reopenedAtBoundary = FocusHistoryStore(
+            directory = dir,
+            clock = MutableClock(boundary + StreakRecoveryPolicy.COOLDOWN_MS, zone),
+            zone = { zone },
+        ).also { it.load() }
+        assertTrue(StreakRecoveryPolicy.tokenAvailable(
+            reopenedAtBoundary.snapshots.value.events, reopenedAtBoundary.millis(),
+        ))
+    }
 }

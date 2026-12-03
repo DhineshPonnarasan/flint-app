@@ -90,13 +90,19 @@ class CheckpointSigningFailureTest {
         FocusHistoryAggregator.summarize(store.snapshots.value, at(today, 18), zone, emptySet())
             .bestRecordedStreak
 
+    private fun rollingBest(store: FocusHistoryStore): Int =
+        FocusHistoryAggregator.summarize(store.snapshots.value, at(today, 18), zone, emptySet())
+            .rolling30DayBestStreak
+
     @Test fun signingOutagePreservesTheAuthenticatedCheckpointAndHistory() = runBlocking {
         val dir = createTempDirectory("flint-sign-outage").toFile()
         writeConsecutive(dir, 420)
         val auth = ToggleAuthenticator(HmacCheckpointAuthenticator(key))
         val store = store(dir, auth)
         store.load()
+        // The authenticated 420-day run is retained as lifetime best; rolling stays 30.
         assertEquals(420, best(store))
+        assertEquals(30, rollingBest(store))
         assertFalse(store.snapshots.value.bestCheckpointUnverified)
 
         val metadataBefore = File(dir, "metadata.v1.json").readBytes()
@@ -107,19 +113,22 @@ class CheckpointSigningFailureTest {
         assertArrayEquals("the checkpoint must be byte-identical", metadataBefore, File(dir, "metadata.v1.json").readBytes())
         assertArrayEquals("history must be byte-identical", logBefore, File(dir, "events.v1.jsonl").readBytes())
         store.load()
-        assertEquals("the old checkpoint still proves 420", 420, best(store))
+        assertEquals("the old checkpoint still proves the lifetime best", 420, best(store))
+        assertEquals(30, rollingBest(store))
         assertFalse(store.snapshots.value.bestCheckpointUnverified)
 
         auth.failSign = false
         assertTrue("compaction resumes once signing recovers", store.compact())
         store.load()
         assertEquals(420, best(store))
+        assertEquals(30, rollingBest(store))
         assertFalse(store.snapshots.value.bestCheckpointUnverified)
 
         // A repeated retry must not inflate the floor.
         assertTrue(store.compact())
         store.load()
         assertEquals(420, best(store))
+        assertEquals(30, rollingBest(store))
         assertTrue(store.snapshots.value.bestCheckpoint.bestRunDays <= 420)
     }
 
@@ -132,7 +141,8 @@ class CheckpointSigningFailureTest {
         // No pruning happened: all 70 days are still on disk and every event is present.
         assertEquals(70, store.snapshots.value.events.count { it.type == "started" })
         assertEquals(140, store.snapshots.value.events.size)
-        assertEquals("only retained history may be claimed", 70, best(store))
+        assertEquals("lifetime best comes from retained history", 70, best(store))
+        assertEquals(30, rollingBest(store))
         assertEquals(0, store.snapshots.value.bestCheckpoint.bestRunDays)
         assertFalse(store.snapshots.value.bestCheckpointUnverified)
     }
@@ -151,6 +161,7 @@ class CheckpointSigningFailureTest {
         val store = store(dir, auth, retentionDays = 10)
         store.load()
         assertEquals(70, best(store))
+        assertEquals(30, rollingBest(store))
         assertFalse(store.snapshots.value.bestCheckpointUnverified)
     }
 
@@ -161,6 +172,7 @@ class CheckpointSigningFailureTest {
         val first = store(dir, real)
         first.load()
         assertEquals(420, best(first))
+        assertEquals(30, rollingBest(first))
         val validMetadata = File(dir, "metadata.v1.json").readBytes()
         val validLog = File(dir, "events.v1.jsonl").readBytes()
 
@@ -177,6 +189,7 @@ class CheckpointSigningFailureTest {
         val reopened = store(dir, real)
         reopened.load()
         assertEquals(420, best(reopened))
+        assertEquals(30, rollingBest(reopened))
         assertFalse(reopened.snapshots.value.bestCheckpointUnverified)
     }
 
@@ -201,6 +214,7 @@ class CheckpointSigningFailureTest {
         assertTrue("the corrupt log must be flagged", store.snapshots.value.degraded)
         assertEquals("no partial pruning while degraded", 120, store.snapshots.value.events.count { it.type == "started" })
         assertEquals(120, best(store))
+        assertEquals(30, rollingBest(store))
         assertTrue(File(dir, "quarantine").listFiles()?.isNotEmpty() == true)
     }
 

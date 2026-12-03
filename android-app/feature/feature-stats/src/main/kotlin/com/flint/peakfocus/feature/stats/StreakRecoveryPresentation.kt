@@ -67,6 +67,10 @@ internal object StreakRecoveryCopy {
 internal fun recoveryExpiresAtEndOfDay(day: LocalDate, zone: ZoneId): Long =
     day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1L
 
+/** A grant in Settings is not live enforcement; the detector must also be bound in this process. */
+internal fun recoveryLivePathA(accessibilityGranted: Boolean, pathABound: Boolean): Boolean =
+    accessibilityGranted && pathABound
+
 /** Presentation enforcement is intact only while the durable latch and Path A are both sound. */
 internal fun recoveryPresentationEnforcementIntact(durableIntact: Boolean, pathALive: Boolean): Boolean =
     durableIntact && pathALive

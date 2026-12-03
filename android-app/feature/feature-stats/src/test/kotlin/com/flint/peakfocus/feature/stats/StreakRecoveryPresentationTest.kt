@@ -261,4 +261,19 @@ class StreakRecoveryPresentationTest {
         assertEquals(false, recoveryInsightsPathALive(false, true, true))
         assertEquals(true, recoveryInsightsPathALive(true, true, true))
     }
+
+    @Test fun livePathARequiresGrantAndDetectorBinding() {
+        assertEquals(false, recoveryLivePathA(accessibilityGranted = false, pathABound = true))
+        assertEquals(false, recoveryLivePathA(accessibilityGranted = true, pathABound = false))
+        assertEquals(false, recoveryLivePathA(accessibilityGranted = false, pathABound = false))
+        assertEquals(true, recoveryLivePathA(accessibilityGranted = true, pathABound = true))
+        // A dead detector keeps presentation degraded even if the durable latch is intact.
+        assertEquals(
+            false,
+            recoveryPresentationEnforcementIntact(
+                durableIntact = true,
+                pathALive = recoveryLivePathA(true, false),
+            ),
+        )
+    }
 }
