@@ -6,8 +6,10 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.lifecycle.ViewModelStore
 import com.flint.peakfocus.blocking.overlay.ProtectionStatus
 import com.flint.peakfocus.core.datastore.*
+import com.flint.peakfocus.core.history.StreakRecoveryProtection
 import com.flint.peakfocus.core.model.*
 import java.io.IOException
+import java.time.LocalDate
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -52,13 +54,17 @@ class TimerArmingViewModelTest {
     private val editor = DataStoreEditorCommitmentStore(disk, clockAtCommit = ::clock, defaultZone = { "UTC" })
     @Before fun main() { Dispatchers.setMain(dispatcher) }
     @After fun cleanup() { owners.forEach { it.clear() }; Dispatchers.resetMain() }
+    private var recovery: StreakRecoveryProtection.BoundProfile? = null
+    private var brokenMarks = 0
     private fun model(): TimerViewModel = TimerViewModel(rules, { listOf(app) }, editor, DataStoreHarderWaitStore(disk),
         now = { clock().wallEpochMs }, newId = { "attempt-${++ids}" }, ioDispatcher = dispatcher,
         protectionClock = ::clock, safety = { EditorSafety(true) }, protectionStatus = health,
         loadPermissions = { permissionReads++; permissions }, livePathA = { liveA }, requestEvaluation = {
             requests++
             if (applyFails) throw IOException("detector unavailable")
-        }).also { vm -> owners += ViewModelStore().also { it.put("timer", vm) } }
+        }, recoveryProtection = { recovery },
+        onRecoveryEnforcementBroken = { brokenMarks++ },
+    ).also { vm -> owners += ViewModelStore().also { it.put("timer", vm) } }
 
     @Test fun `PC-61 no permissions declines before any Timer write and retains the draft`() = runTest(dispatcher) {
         permissions = TimerPermissions(); liveA = false
@@ -187,14 +193,27 @@ class TimerArmingViewModelTest {
         assertEquals(listOf(saved), rules.rules.first())
     }
 
-    @Test fun `PC-61 Path B alone saves and arms without Accessibility or overlay permission`() = runTest(dispatcher) {
-        permissions = TimerPermissions(usageAccess = true); liveA = false
+    @Test fun `P0-1 Path B with overlay saves and arms without Accessibility`() = runTest(dispatcher) {
+        permissions = TimerPermissions(usageAccess = true, overlayGranted = true); liveA = false
         health.value = readyTimerStatus(clock()).copy(detectors = ProtectionStatus.DetectorHealth(false, ProtectionStatus.PathBState.ENFORCING, emptySet()))
         val vm = model(); runCurrent(); vm.selectApps(listOf(app)); vm.start(); runCurrent()
         val saved = rules.rules.first().single()
         health.value = readyTimerStatus(clock(), listOf(saved.id)).copy(detectors = health.value.detectors)
         runCurrent()
         assertTrue(vm.uiState.value.arming is TimerArmingState.Armed)
+    }
+
+    @Test fun `P0-1 Path B without overlay refuses the start before any Timer write`() = runTest(dispatcher) {
+        permissions = TimerPermissions(usageAccess = true); liveA = false
+        health.value = readyTimerStatus(clock()).copy(detectors = ProtectionStatus.DetectorHealth(false, ProtectionStatus.PathBState.ENFORCING, emptySet()))
+        val vm = model(); runCurrent(); vm.selectApps(listOf(app)); vm.selectDuration(5)
+        val draft = vm.uiState.value.draft
+        vm.start(); runCurrent()
+        assertEquals(0, disk.writes); assertTrue(rules.rules.first().isEmpty())
+        assertEquals(draft, vm.uiState.value.draft)
+        assertEquals("Flint can see app opens but cannot block yet. Allow Display over other apps, or turn on the Flint Accessibility service.", vm.uiState.value.error)
+        assertTrue(vm.uiState.value.startErrorIsPrerequisite)
+        assertFalse((vm.uiState.value.arming as TimerArmingState.Degraded).committed)
     }
 
     @Test fun `PC-65 storage failure leaves the draft and old rules while retry creates only one Timer`() = runTest(dispatcher) {
@@ -257,6 +276,15 @@ class TimerArmingViewModelTest {
         assertEquals(listOf(rule), rules.rules.first())
     }
 
+    @Test fun `P0-1 process restart never restores Armed without a fresh exact-ID observation`() = runTest(dispatcher) {
+        // Force-stop relaunch: the status may still name an active cause, but with no
+        // arm attempt in this process the timer must stay Idle, never Armed.
+        health.value = readyTimerStatus(clock(), listOf("some-persisted-id"))
+        val vm = model(); runCurrent()
+        assertTrue(vm.uiState.value.sessions.isEmpty())
+        assertEquals(TimerArmingState.Idle, vm.uiState.value.arming)
+    }
+
     @Test fun `PC-77 Armed health lookups slow to ten seconds and an explicit resume refreshes immediately`() = runTest(dispatcher) {
         val vm = model(); runCurrent(); vm.selectApps(listOf(app)); vm.start(); runCurrent()
         val saved = rules.rules.first().single(); health.value = readyTimerStatus(clock(), listOf(saved.id)); runCurrent()
@@ -270,5 +298,70 @@ class TimerArmingViewModelTest {
         assertEquals(initial + 1, permissionReads)
         vm.refreshHealth(); runCurrent(); assertEquals(initial + 2, permissionReads)
         vm.setVisible(false)
+    }
+
+    @Test fun `recovery challenge refuses Armed via Path B alone after Accessibility revoke`() = runTest(dispatcher) {
+        recovery = StreakRecoveryProtection.bind(
+            listOf(app.packageName), false,
+            LocalDate.of(2026, 11, 20), LocalDate.of(2026, 11, 19), base,
+        )
+        val vm = model(); runCurrent(); vm.selectApps(listOf(app)); vm.selectDuration(15); vm.start(); runCurrent()
+        val saved = rules.rules.first().single()
+        health.value = readyTimerStatus(clock(), listOf(saved.id)); runCurrent()
+        assertTrue(vm.uiState.value.arming is TimerArmingState.Armed)
+        assertTrue(vm.uiState.value.recoveryProtectionLocked)
+        // Path B would normally keep Armed without Accessibility; recovery must not.
+        permissions = TimerPermissions(usageAccess = true, overlayGranted = true)
+        liveA = false
+        health.value = readyTimerStatus(clock(), listOf(saved.id)).copy(
+            detectors = readyTimerStatus(clock(), listOf(saved.id)).detectors.copy(
+                accessibilityConnected = false,
+                pathB = ProtectionStatus.PathBState.ENFORCING,
+            ),
+        )
+        vm.refreshHealth(); runCurrent()
+        val degraded = vm.uiState.value.arming as TimerArmingState.Degraded
+        assertTrue(degraded.committed)
+        assertTrue(degraded.reason.contains("Accessibility"))
+        assertTrue(vm.uiState.value.startPrerequisite!!.contains("Accessibility"))
+        assertTrue(brokenMarks > 0)
+    }
+
+    @Test fun `recovery challenge polls permission health every second while locked`() = runTest(dispatcher) {
+        recovery = StreakRecoveryProtection.bind(
+            listOf(app.packageName), false,
+            LocalDate.of(2026, 11, 20), LocalDate.of(2026, 11, 19), base,
+        )
+        val vm = model(); runCurrent(); vm.selectApps(listOf(app)); vm.start(); runCurrent()
+        val saved = rules.rules.first().single()
+        health.value = readyTimerStatus(clock(), listOf(saved.id)); runCurrent()
+        vm.setVisible(true); runCurrent()
+        val initial = permissionReads
+        advanceTimeBy(1_000); health.value = readyTimerStatus(clock(), listOf(saved.id)); runCurrent()
+        assertEquals(initial + 1, permissionReads)
+        vm.setVisible(false)
+    }
+
+    @Test fun `recovery freeze rejects app substitution through selectApps`() = runTest(dispatcher) {
+        recovery = StreakRecoveryProtection.bind(
+            listOf(app.packageName), false,
+            LocalDate.of(2026, 11, 20), LocalDate.of(2026, 11, 19), base,
+        )
+        val other = InstalledApp("com.google.android.calendar", "Calendar", null)
+        val vm = TimerViewModel(
+            rules, { listOf(app, other) }, editor, DataStoreHarderWaitStore(disk),
+            now = { clock().wallEpochMs }, newId = { "attempt-${++ids}" }, ioDispatcher = dispatcher,
+            protectionClock = ::clock, safety = { EditorSafety(true) }, protectionStatus = health,
+            loadPermissions = { permissionReads++; permissions }, livePathA = { liveA },
+            requestEvaluation = { requests++ }, recoveryProtection = { recovery },
+            onRecoveryEnforcementBroken = { brokenMarks++ },
+        ).also { owners += ViewModelStore().also { store -> store.put("timer-sub", it) } }
+        runCurrent()
+        assertTrue(vm.uiState.value.recoveryProtectionLocked)
+        assertFalse(vm.uiState.value.canEditApps)
+        assertEquals(setOf(AppRef(app.packageName)), vm.uiState.value.draft.apps)
+        vm.selectApps(listOf(other)); runCurrent()
+        assertEquals(setOf(AppRef(app.packageName)), vm.uiState.value.draft.apps)
+        assertFalse(vm.uiState.value.draft.apps.any { it.packageName == other.packageName })
     }
 }
