@@ -2,9 +2,6 @@ package com.flint.peakfocus.core.history
 
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Clock
 import java.time.Instant
@@ -410,14 +407,13 @@ class FocusHistoryStore(
         val temporary = File(file.parentFile, file.name + ".tmp")
         try {
             FileOutputStream(temporary).use { write(it); it.flush(); it.fd.sync() }
-            // REPLACE_EXISTING is required on Windows JVM hosts: File.renameTo fails when the
-            // destination already exists. On Android/Linux, ATOMIC_MOVE still replaces in place.
-            val from = temporary.toPath()
-            val to = file.toPath()
-            try {
-                Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(from, to, StandardCopyOption.REPLACE_EXISTING)
+            // On Android/Linux rename(2) replaces the destination atomically. A Windows JVM
+            // test host refuses to rename over an existing file, so fall back there only:
+            // java.nio.file is API 26+ and is not covered by core-library desugaring, and the
+            // product's minSdk is 23.
+            if (!temporary.renameTo(file)) {
+                check(file.delete()) { "History replace failed" }
+                check(temporary.renameTo(file)) { "History replace failed" }
             }
         }
         finally { temporary.delete() }
