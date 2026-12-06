@@ -15,14 +15,29 @@ public struct FlintHistorySessionSummary: Identifiable, Equatable, Sendable {
     public let intervals: [DateInterval]
     /// intervals retain possible coverage; focusedSeconds also discounts these placement budgets.
     public let uncertainGaps: [FlintUncertainFocusGap]
+    /// A Pomodoro chain's planned round count, from its `started` event (F01). nil for other sessions.
+    public let plannedRounds: Int?
+    /// Rounds proven ended: an observed planned rest `k` proves rounds 1…k, and `completed`
+    /// proves all of them. A deadline alone never credits a round.
+    public let observedRounds: Int
     public var focusedSeconds: TimeInterval { FlintHistoryBounds.lowerBound([self]) }
     public var isInProgress: Bool { outcome == .running }
 
+    /// "2 of 4 rounds", or nil when the session is not a chain.
+    public var roundsText: String? {
+        guard let plannedRounds, plannedRounds > 1 else { return nil }
+        return "\(observedRounds) of \(plannedRounds) rounds"
+    }
+
     public init(id: String, name: String, startedAt: Date, endedAt: Date, outcome: FlintHistoryOutcome,
-                inferred: Bool, route: String?, intervals: [DateInterval], uncertainGaps: [FlintUncertainFocusGap] = []) {
+                inferred: Bool, route: String?, intervals: [DateInterval],
+                uncertainGaps: [FlintUncertainFocusGap] = [], plannedRounds: Int? = nil,
+                observedRounds: Int = 0) {
         self.id = id; self.name = name; self.startedAt = startedAt; self.endedAt = endedAt
         self.outcome = outcome; self.inferred = inferred; self.route = route; self.intervals = intervals
         self.uncertainGaps = uncertainGaps
+        self.plannedRounds = plannedRounds
+        self.observedRounds = observedRounds
     }
 }
 
@@ -35,12 +50,14 @@ public struct FlintHistoryDay: Equatable, Sendable, Identifiable {
     public var endedEarly = 0
     public var inProgress = false
     public var unconfirmed = 0
+    /// True when a `streak_recovered` bridge covers this local day (not a fake completed session).
+    public var recovered = false
 
     public init(start: Date, focusedSeconds: TimeInterval?, completed: Int = 0, endedEarly: Int = 0,
-                inProgress: Bool = false, unconfirmed: Int = 0) {
+                inProgress: Bool = false, unconfirmed: Int = 0, recovered: Bool = false) {
         self.start = start; self.focusedSeconds = focusedSeconds; self.completed = completed
         self.endedEarly = endedEarly; self.inProgress = inProgress
-        self.unconfirmed = unconfirmed
+        self.unconfirmed = unconfirmed; self.recovered = recovered
     }
 }
 
@@ -49,20 +66,51 @@ public struct FlintHistorySummary: Sendable {
     public let sessions: [FlintHistorySessionSummary]
     public let days: [FlintHistoryDay]
     public let streak: Int
+    /// Longest consecutive completed-focus-day run in the rolling 30-local-day streak window
+    /// that is also within retained history. Derived only. UI must label it
+    /// "Best recorded streak" — not an all-time claim.
+    public let bestRecordedStreak: Int
     public var focusedSeconds: TimeInterval { days.compactMap(\.focusedSeconds).reduce(0, +) }
 
     public init(availability: FlintHistoryAvailability, sessions: [FlintHistorySessionSummary],
-                days: [FlintHistoryDay], streak: Int) {
-        self.availability = availability; self.sessions = sessions; self.days = days; self.streak = streak
+                days: [FlintHistoryDay], streak: Int, bestRecordedStreak: Int = 0) {
+        self.availability = availability; self.sessions = sessions; self.days = days
+        self.streak = streak; self.bestRecordedStreak = bestRecordedStreak
     }
 }
 
 public enum FlintHistoryAggregator {
+    /// Derived streak calculation window: today plus the preceding 29 local days.
+    /// This is neither raw-event retention nor the Insights day strip; it only bounds
+    /// the day keys used for current/best streak and recovery continuity.
+    public static let streakHistoryWindowDays = 30
+
+    public static func streakWindowStart(today: Date, calendar: Calendar) -> Date? {
+        calendar.date(byAdding: .day, value: -(streakHistoryWindowDays - 1), to: today)
+    }
+
+    /// Retained history may be older; streak credit never reaches behind this rolling start.
+    public static func effectiveStreakHistoryStart(historyStart: Date?, today: Date,
+                                                   calendar: Calendar) -> Date? {
+        guard let historyStart, let windowStart = streakWindowStart(today: today, calendar: calendar) else {
+            return historyStart
+        }
+        return max(historyStart, windowStart)
+    }
+
+    private static func streakDaysInWindow(_ completedDays: Set<Date>, today: Date,
+                                           historyStart: Date?, calendar: Calendar) -> Set<Date> {
+        guard let start = effectiveStreakHistoryStart(historyStart: historyStart, today: today,
+                                                      calendar: calendar) else { return [] }
+        return Set(completedDays.filter { $0 >= start && $0 <= today })
+    }
+
     public static func summarize(_ snapshot: FlintHistorySnapshot, activeSessionID: String?,
                                  now: Date, calendar: Calendar = .current, dayCount: Int = 7) -> FlintHistorySummary {
         let sessions = sessionSummaries(snapshot.events, activeSessionID: activeSessionID, now: now)
         let today = calendar.startOfDay(for: now)
         let historyDay = snapshot.historyStart.map { calendar.startOfDay(for: $0) }
+        let streakStart = effectiveStreakHistoryStart(historyStart: historyDay, today: today, calendar: calendar)
         var days = (0..<max(1, min(401, dayCount))).reversed().compactMap { offset -> FlintHistoryDay? in
             guard let start = calendar.date(byAdding: .day, value: -offset, to: today) else { return nil }
             let hasData = snapshot.availability != .unavailable && historyDay.map { start >= $0 } == true
@@ -89,14 +137,67 @@ public enum FlintHistoryAggregator {
                 }
             }
         }
-        let completedDays = Set(sessions.filter { $0.outcome == .completed }.map { calendar.startOfDay(for: $0.endedAt) })
-        var cursor = completedDays.contains(today) ? today : calendar.date(byAdding: .day, value: -1, to: today)
+        let completed = Set(sessions.filter { $0.outcome == .completed }
+            .map { calendar.startOfDay(for: $0.endedAt) })
+        // Recovered days bridge continuity without fabricating completed sessions (policy v1).
+        // Continuity uses the rolling streak window, not the full retained-history start.
+        let recovered = Set(StreakRecoveryPolicy.recoveredDays(
+            events: snapshot.events, historyStart: streakStart, calendar: calendar)
+            .filter { $0 >= (streakStart ?? .distantPast) && $0 <= today })
+        for index in days.indices where recovered.contains(days[index].start) {
+            days[index].recovered = true
+        }
+        let completedInWindow = Set(completed.filter { $0 <= today })
+        let streakDays = StreakRecoveryPolicy.streakDays(completed: completedInWindow, recovered: recovered)
+        let streak = currentStreak(completedDays: streakDays, today: today,
+                                   historyStart: streakStart, calendar: calendar)
+        let best = max(streak, bestRecordedStreak(completedDays: streakDays, today: today,
+                                                 historyStart: streakStart, calendar: calendar))
+        return .init(availability: snapshot.availability, sessions: sessions, days: days,
+                     streak: streak, bestRecordedStreak: best)
+    }
+
+    /// Current streak: consecutive completed local days ending today, or yesterday when today
+    /// has no completion. Zero when neither today nor yesterday is completed. Days before
+    /// the rolling 30-local-day window or retained history start break the run; future-dated
+    /// days never credit. Multiple completions on one day count once.
+    ///
+    /// Local days use the *current* calendar time zone (`startOfDay(for:)` of each completion
+    /// end). Stored event `tz` is provenance only; changing the device time zone rebuckets
+    /// history without rewriting event timestamps.
+    public static func currentStreak(completedDays: Set<Date>, today: Date, historyStart: Date?,
+                                     calendar: Calendar) -> Int {
+        let eligible = streakDaysInWindow(completedDays, today: today,
+                                          historyStart: historyStart, calendar: calendar)
+        var cursor: Date? = eligible.contains(today) ? today : calendar.date(byAdding: .day, value: -1, to: today)
         var streak = 0
-        while let day = cursor, let historyDay, day >= historyDay, completedDays.contains(day) {
+        while let day = cursor, eligible.contains(day) {
             streak += 1
             cursor = calendar.date(byAdding: .day, value: -1, to: day)
         }
-        return .init(availability: snapshot.availability, sessions: sessions, days: days, streak: streak)
+        return streak
+    }
+
+    /// Longest consecutive completed-day run in retained history that also falls inside
+    /// the rolling 30-local-day window ending today. Future-dated days are ignored.
+    public static func bestRecordedStreak(completedDays: Set<Date>, today: Date, historyStart: Date?,
+                                          calendar: Calendar) -> Int {
+        let sorted = streakDaysInWindow(completedDays, today: today,
+                                        historyStart: historyStart, calendar: calendar).sorted()
+        guard !sorted.isEmpty else { return 0 }
+        var best = 1
+        var run = 1
+        for index in 1..<sorted.count {
+            let previous = sorted[index - 1]
+            let expected = calendar.date(byAdding: .day, value: 1, to: previous)
+            if sorted[index] == expected {
+                run += 1
+                best = max(best, run)
+            } else {
+                run = 1
+            }
+        }
+        return best
     }
 
     public static func sessionSummaries(_ records: [FlintHistoryEvent], activeSessionID: String?,
@@ -334,8 +435,23 @@ public enum FlintHistoryAggregator {
             for pass in relatedPasses where pass.uncertainTime {
                 uncertainGaps.append(uncertainGap(maximum: 3600))
             }
+            let plannedRounds = start.rounds
+            let lastObservedRest = events.compactMap { event -> Int? in
+                guard event.type == .breakStarted, event.kind == "planned", let grant = event.grant,
+                      let range = grant.range(of: ".rest", options: .backwards) else { return nil }
+                return Int(grant[range.upperBound...])
+            }.max() ?? 0
+            // An observed planned rest k proves rounds 1…k ended; `completed` proves them all.
+            let observedRounds: Int
+            if outcome == .completed {
+                observedRounds = plannedRounds ?? max(0, lastObservedRest)
+            } else {
+                observedRounds = min(lastObservedRest, plannedRounds ?? lastObservedRest)
+            }
             return .init(id: id, name: start.name ?? "Focus", startedAt: start.date, endedAt: end,
-                         outcome: outcome, inferred: inferred, route: route, intervals: intervals, uncertainGaps: uncertainGaps)
+                         outcome: outcome, inferred: inferred, route: route, intervals: intervals,
+                         uncertainGaps: uncertainGaps, plannedRounds: plannedRounds,
+                         observedRounds: observedRounds)
         }.sorted { $0.startedAt == $1.startedAt ? $0.id < $1.id : $0.startedAt < $1.startedAt }
     }
 
@@ -364,10 +480,14 @@ private extension FlintHistoryEvent {
 public enum FlintHistoryReconciler {
     /// Drain committed outbox records and maintain retention. History is a projection:
     /// only the lifecycle owner may commit an end, including during cold-start recovery.
+    /// `project` publishes owner-committed intents left in other outboxes (the protection
+    /// ledger's breaks and pass) to the inbox; the reads below drain them.
     public static func reconcile(store: FlintHistoryStore, activeSession: FlintActiveSession?, now: Date,
-                                 calendar: Calendar = .current) -> FlintHistorySnapshot {
+                                 calendar: Calendar = .current,
+                                 project: ((FlintHistoryStore, FlintHistorySnapshot) -> Void)? = nil) -> FlintHistorySnapshot {
         let snapshot = store.read()
         guard snapshot.availability != .unavailable else { return snapshot }
+        project?(store, snapshot)
         store.compactIfNeeded()
         return store.read()
     }

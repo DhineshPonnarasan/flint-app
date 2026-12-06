@@ -351,6 +351,93 @@ public final class FlintHistoryStore: @unchecked Sendable {
         }
     }
 
+    /// Host-only atomic streak recovery: drain → derive sessions → evaluate → append main.
+    /// Extensions cannot use this path; forged inbox `streak_recovered` rows are dropped on drain.
+    public func commitStreakRecovery(
+        now: Date? = nil,
+        calendar: Calendar = .current,
+        activeSessionID: String? = nil,
+        recoveryId: String? = nil,
+        protection: StreakRecoveryProtection.BoundProfile? = nil,
+        protectionActive: Bool = true
+    ) -> StreakRecoveryCommitter.Result {
+        hostOperation(fallback: .persistFailed) {
+            // Authoritative store clock — never trust a UI-supplied timestamp alone.
+            let commitNow = clock()
+            let inbox = readInbox()
+            var loaded = readMain(inbox: inbox)
+            var metadata = recoverMetadata(lines: loaded.lines, inbox: inbox)
+            recoverClear(&metadata, loaded: &loaded)
+            drain(&metadata, loaded: &loaded, inbox: inbox)
+            let snap = snapshot(loaded, metadata: metadata)
+            let sessions = FlintHistoryAggregator.sessionSummaries(
+                snap.events, activeSessionID: activeSessionID, now: commitNow)
+            let readable = snap.availability != .unavailable
+            guard let protection, !protection.isEmpty else {
+                return .rejected(reason: protection == nil ? "protection_required" : "empty_protection")
+            }
+            guard protectionActive else {
+                return .rejected(reason: "protection_inactive")
+            }
+            switch StreakRecoveryPolicy.evaluate(
+                sessions: sessions,
+                events: snap.events,
+                now: commitNow,
+                calendar: calendar,
+                historyStart: snap.historyStart,
+                readable: readable
+            ) {
+            case .unavailable(let reason):
+                return .rejected(reason: reason)
+            case .offer(let challenge):
+                guard calendar.isDate(protection.recoveryDay, inSameDayAs: challenge.recoveryDay),
+                      calendar.isDate(protection.missedDay, inSameDayAs: challenge.missedDay) else {
+                    return .rejected(reason: "protection_mismatch")
+                }
+                let extra = Set(protection.qualifiedSessionIds)
+                guard StreakRecoveryPolicy.isSatisfied(
+                    sessions: sessions,
+                    challenge: challenge,
+                    calendar: calendar,
+                    events: snap.events,
+                    fingerprint: protection.fingerprint,
+                    extraQualifiedIds: extra
+                ) else {
+                    return .rejected(reason: "insufficient_duration")
+                }
+                let event = StreakRecoveryPolicy.buildRecoveryEvent(
+                    challenge: challenge,
+                    sessions: sessions,
+                    now: commitNow,
+                    calendar: calendar,
+                    timeZone: calendar.timeZone,
+                    recoveryId: recoveryId ?? UUID().uuidString,
+                    events: snap.events,
+                    fingerprint: protection.fingerprint,
+                    extraQualifiedIds: extra
+                )
+                guard StreakRecoveryPolicy.isWellFormedRecovery(event) else {
+                    return .rejected(reason: "malformed_recovery")
+                }
+                let recovered = StreakRecoveryPolicy.recoveredDays(
+                    events: snap.events, historyStart: snap.historyStart, calendar: calendar)
+                if recovered.contains(calendar.startOfDay(for: challenge.missedDay)) {
+                    return .rejected(reason: "already_recovered")
+                }
+                do {
+                    let data = try encodedLine(event)
+                    guard let line = parse(data) else { return .persistFailed }
+                    try appendMain([line])
+                    loaded.lines.append(line)
+                    markChanged("streak_recovery")
+                    return .success(event: event, challenge: challenge)
+                } catch {
+                    return .persistFailed
+                }
+            }
+        }
+    }
+
     private func hostOperation<T>(fallback: T, _ body: () -> T) -> T {
         guard isHost, let directory else { return fallback }
         mutex.lock()
@@ -451,6 +538,11 @@ public final class FlintHistoryStore: @unchecked Sendable {
                 } else if line.at.map({ FlintHistoryEvent.milliseconds($0) < clearedAt }) ?? true { continue }
             }
             if let id = line.id, !ids.insert(id).inserted { continue }
+            // Recovery bridges are host-committed via appendMain only — never via inbox.
+            if let event = line.event,
+               event.type == .streakRecovered || event.type.wireName == StreakRecoveryPolicy.wireType {
+                continue
+            }
             additions.append(line)
         }
         let combined = loaded.lines + additions
