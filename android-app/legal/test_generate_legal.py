@@ -129,7 +129,9 @@ class LegalGeneratorTest(unittest.TestCase):
     def test_glance_missing_empty_and_holderless_source_license_fail(self):
         self.use_glance_protobuf()
         path = self.repo / "android-app/legal/licenses/protobuf-28.2-LICENSE.txt"
-        actual = path.read_bytes()
+        # The fixture is materialized from the checkout, which may use CRLF on Windows.
+        # Normalize so the byte-level edits below target the same text the generator reads.
+        actual = path.read_bytes().replace(b"\r\n", b"\n")
         path.unlink()
         with self.assertRaises(FileNotFoundError):
             self.run_generator()

@@ -199,10 +199,14 @@ def generate(inventory_path, repo, output):
     output.mkdir(parents=True, exist_ok=True)
     policy = repo / "docs/privacy-policy.md"
     shutil.copyfile(policy, output / "privacy-policy.md")
-    (output / "open-source-licenses.txt").write_text("\n".join(lines), encoding="utf-8")
-    (output / "dependency-list.json").write_text(json.dumps(dict(
-        schemaVersion=1, privacyPolicySha256=digest(policy.read_bytes()),
-        components=components, fonts=font_entries), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    # Generated artifacts are byte-compared across platforms; never let the host's
+    # newline translation turn deterministic output into CRLF on Windows.
+    with open(output / "open-source-licenses.txt", "w", encoding="utf-8", newline="\n") as file:
+        file.write("\n".join(lines))
+    with open(output / "dependency-list.json", "w", encoding="utf-8", newline="\n") as file:
+        file.write(json.dumps(dict(
+            schemaVersion=1, privacyPolicySha256=digest(policy.read_bytes()),
+            components=components, fonts=font_entries), indent=2, sort_keys=True) + "\n")
     print(f"Bundled canonical policy, {len(components)} release libraries, {len(font_entries)} fonts, {len(texts)} full notice texts")
 
 
