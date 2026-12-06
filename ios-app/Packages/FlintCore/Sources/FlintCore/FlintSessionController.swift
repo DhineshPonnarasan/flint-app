@@ -591,7 +591,7 @@ public final class FlintSessionController {
     }
 
     /// Shared Start Focus / Shortcuts / Focus Filter gate for an active recovery freeze.
-    static func enforceRecoverySelectionGate(
+    public static func enforceRecoverySelectionGate(
         selectionFingerprint: String,
         authorizationApproved: Bool,
         guardStore: RecoveryChallengeGuardStore = RecoveryChallengeGuardStore(),
