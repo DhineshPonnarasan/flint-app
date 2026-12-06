@@ -61,6 +61,8 @@ import com.flint.peakfocus.core.common.theme.FlintNumerals
 import com.flint.peakfocus.core.common.theme.FlintPalette
 import com.flint.peakfocus.core.common.theme.FlintSpacing
 import com.flint.peakfocus.core.common.theme.FlintText
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.sin
@@ -151,7 +153,13 @@ fun FlintStreakEmber(
     val windowFocused = windowInfo.isWindowFocused
     val hostView = LocalView.current
     val context = LocalContext.current
-    val frames = remember(context) { StreakAtlasFrames.get(context) }
+    // Decode/crop the atlas off the main thread: it is a multi-hundred-KB PNG split into
+    // 45 frames, and composition must not pay for that. The loader caches per process, so
+    // later hosts hit memory instead of decoding again.
+    var frames by remember { mutableStateOf<List<ImageBitmap>>(emptyList()) }
+    LaunchedEffect(context) {
+        frames = withContext(Dispatchers.Default) { StreakAtlasFrames.get(context) }
+    }
     var onScreen by remember { mutableStateOf(true) }
     var elapsedMs by remember { mutableLongStateOf(0L) }
     val shouldAnimate = flameShouldAnimate(
