@@ -2,9 +2,6 @@ package com.flint.peakfocus.core.history
 
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -50,12 +47,12 @@ class FocusNotificationState(private val file: File) : FocusCompletionDeliverySt
         val temp = File(file.parentFile, file.name + ".tmp")
         try {
             FileOutputStream(temp).use { it.write(bytes); it.flush(); it.fd.sync() }
-            val target = file.toPath()
-            val source = temp.toPath()
-            try {
-                Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+            // rename(2) replaces atomically on Android/Linux. A Windows JVM host refuses to
+            // rename over an existing file; fall back there only. java.nio.file is API 26+
+            // and is not covered by core-library desugaring (minSdk 23).
+            if (!temp.renameTo(file)) {
+                check(file.delete()) { "Notification state replace failed" }
+                check(temp.renameTo(file)) { "Notification state replace failed" }
             }
         } finally {
             temp.delete()
