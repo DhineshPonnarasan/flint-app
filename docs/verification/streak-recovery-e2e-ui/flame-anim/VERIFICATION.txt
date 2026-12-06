@@ -1,0 +1,11 @@
+FLAME ANIMATION VERIFICATION
+Date: 2026-11-20
+Root cause of static Insights flame: global animator_duration_scale was 0 on emulator-5560.
+rememberReducedMotion() treats scale < 1 as Reduce Motion, so FlintStreakEmber freezes on atlas frame 0.
+Implementation: Android draws flint_streak_sheet.png (45 frames x 60ms) via Canvas + withFrameNanos.
+iOS draws flint_streak_fire.gif frames via TimelineView.
+Evidence with scale=1:
+- 11-insights-flame-live.mp4 (5s continuous)
+- 24-resume-after-tab.mp4 (resume after Today tab)
+- Pixel diffs A/B/C: 2929, 4666, 6005 differing samples in flame region
+- Reduce motion (scale=0): 0 differing samples between 400ms captures

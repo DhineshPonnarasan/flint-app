@@ -1,0 +1,7 @@
+﻿ROOT CAUSE (2026-11-20):
+uiautomator dump registers UiAutomation which invokes
+AccessibilityManagerService.restoreCurrentUserForTestAutomationIfNeededLocked
+and clears Enabled/Bound accessibility services (logcat: accessibility changed to false).
+This also correlates with System UI ANRs during dumps.
+REMEDY: after enabling Flint Accessibility, do not run uiautomator dump.
+Use screencap + known tap coordinates only.

@@ -1,0 +1,11 @@
+﻿
+11-20 06:35:08.102  4384  4388 I app.flint.focus: Compiler allocated 6248KB to compile kotlin.Unit 
+com.flint.peakfocus.feature.blocklist.TimerScreenKt.TodayScene$lambda$135$lambda$132(java.lang.String, 
+java.lang.String, com.flint.peakfocus.feature.blocklist.TimerUiState, boolean, int, 
+androidx.compose.runtime.MutableState, com.flint.peakfocus.core.common.ui.StreakEmberMood, 
+com.flint.peakfocus.core.history.FocusSummary, java.lang.String, kotlin.jvm.functions.Function0, 
+kotlin.jvm.functions.Function0, kotlin.jvm.functions.Function0, kotlin.jvm.functions.Function0, 
+kotlin.jvm.functions.Function1, androidx.compose.foundation.layout.BoxWithConstraintsScope, 
+androidx.compose.runtime.Composer, int)
+
+

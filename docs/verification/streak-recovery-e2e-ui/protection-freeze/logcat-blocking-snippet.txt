@@ -1,0 +1,28 @@
+﻿
+11-20 08:40:51.673 10067 10067 D FlintTimer: readiness=READY pathA=true accessibility=true usageAccess=true 
+overlay=true pathB=STANDBY startReady=true reason=none arming=Armed
+11-20 08:40:57.283 10067 10067 D FlintTimer: readiness=READY pathA=false accessibility=true usageAccess=true 
+overlay=true pathB=ENFORCING startReady=true reason=none arming=Armed
+11-20 08:41:07.844 10067 10067 D FlintTimer: readiness=READY pathA=true accessibility=true usageAccess=true 
+overlay=true pathB=STANDBY startReady=true reason=none arming=Armed
+11-20 08:42:10.228 10067 10067 D FlintTimer: readiness=READY pathA=true accessibility=true usageAccess=true 
+overlay=true pathB=STANDBY startReady=true reason=none arming=Armed
+11-20 08:42:15.513 10067 10067 D FlintTimer: readiness=READY pathA=false accessibility=true usageAccess=true 
+overlay=true pathB=ENFORCING startReady=true reason=none arming=Armed
+11-20 08:42:25.998 10067 10067 D FlintTimer: readiness=READY pathA=true accessibility=true usageAccess=true 
+overlay=true pathB=STANDBY startReady=true reason=none arming=Armed
+11-20 08:42:33.355 10067 10067 D FlintTimer: readiness=READY pathA=false accessibility=true usageAccess=true 
+overlay=true pathB=ENFORCING startReady=true reason=none arming=Armed
+11-20 08:42:43.732 10067 10067 D FlintTimer: readiness=READY pathA=true accessibility=true usageAccess=true 
+overlay=true pathB=UNKNOWN startReady=true reason=none arming=Armed
+11-20 08:42:43.784 10067 10067 D FlintTimer: readiness=READY pathA=true accessibility=true usageAccess=true 
+overlay=true pathB=STANDBY startReady=true reason=none arming=Armed
+11-20 08:42:56.626 10067 10067 D FlintTimer: readiness=READY pathA=false accessibility=true usageAccess=true 
+overlay=true pathB=ENFORCING startReady=true reason=none arming=Armed
+11-20 08:42:58.370 10067 10067 D FlintTimer: readiness=READY pathA=false accessibility=true usageAccess=true 
+overlay=true pathB=ENFORCING startReady=false reason=Calling or Home safety could not be checked. Retry before 
+starting protection. arming=Degraded
+11-20 08:42:58.442 10067 10067 D FlintTimer: readiness=READY pathA=false accessibility=true usageAccess=true 
+overlay=true pathB=ENFORCING startReady=true reason=none arming=Armed
+
+

@@ -1,0 +1,5 @@
+EVENTS (redacted ids shortened):
+- prior-day completed @ 1795010400000..1795010700000 (seeded fixture, Nov 18 window)
+- genuine completed session-timer ...6bbf81f1 (5m today via UI)
+- genuine completed session-timer ...4e513345e980 (10m today via UI)
+- streak_recovered 133eeaf8... at 1795174455351, breakEnd=1795064400000, sessions=[both genuine], NO completed for missed day

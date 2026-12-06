@@ -1,0 +1,2 @@
+{"v":1,"id":"start-prior","type":"started","session":"prior-day","at":1795010400000,"tz":"America/New_York","plannedEnd":1795010700000,"tier":"easy","source":"manual","name":"Prior day"}
+{"v":1,"id":"end-prior","type":"completed","session":"prior-day","at":1795010700000,"tz":"America/New_York","timeConfidence":{"kind":"certain"}}
