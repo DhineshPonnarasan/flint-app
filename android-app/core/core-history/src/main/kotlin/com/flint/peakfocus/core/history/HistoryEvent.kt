@@ -8,7 +8,12 @@ enum class HistoryEventType(val wireName: String, val terminal: Boolean = false)
     SUPERSEDED("superseded", true), BREAK_STARTED("break_started"), BREAK_ENDED("break_ended"),
     PASS_USED("pass_used"), FAILED_TO_ARM("failed_to_arm"), OPEN_INTERCEPTED("open_intercepted"),
     PROTECTION_DEGRADED("protection_degraded"), PROTECTION_RESTORED("protection_restored"),
-    ACCESS_STARTED("access_started"), ACCESS_ENDED("access_ended");
+    ACCESS_STARTED("access_started"), ACCESS_ENDED("access_ended"),
+    /**
+     * Continuity bridge for streak recovery (policy v1). Not a session terminal.
+     * Older readers preserve the line and ignore aggregation until they understand it.
+     */
+    STREAK_RECOVERED("streak_recovered");
 
     companion object {
         fun fromWire(name: String): HistoryEventType? = entries.firstOrNull { it.wireName == name }
@@ -49,6 +54,11 @@ data class HistoryEvent(
     val opaque: Boolean = false,
     /** Absent in legacy records; inferred alone does not imply uncertain time. */
     val timeConfidence: HistoryEventTimeConfidence? = null,
+    /**
+     * F01: the planned round count of a Pomodoro parent's `started` event. Additive — records
+     * without it stay valid and a reader that does not know it keeps `originalLine`.
+     */
+    val rounds: Int? = null,
 ) {
     val knownType: HistoryEventType? get() = if (v == 1 && !opaque) HistoryEventType.fromWire(type) else null
 

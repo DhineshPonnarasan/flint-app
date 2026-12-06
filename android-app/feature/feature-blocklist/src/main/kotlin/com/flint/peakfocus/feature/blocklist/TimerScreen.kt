@@ -3,7 +3,9 @@ package com.flint.peakfocus.feature.blocklist
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,13 +20,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -53,14 +58,19 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -72,25 +82,41 @@ import com.flint.peakfocus.core.common.theme.FlintSpacing
 import com.flint.peakfocus.core.common.ui.BoneButton
 import com.flint.peakfocus.core.common.ui.EmberButton
 import com.flint.peakfocus.core.common.ui.EmberLandscape
+import com.flint.peakfocus.core.common.ui.FlintAppTile
 import com.flint.peakfocus.core.common.ui.FlintChip
 import com.flint.peakfocus.core.common.ui.FlintChipText
+import com.flint.peakfocus.core.common.ui.FlintCard
 import com.flint.peakfocus.core.common.ui.FlintChoiceCard
 import com.flint.peakfocus.core.common.ui.FlintCircleButton
 import com.flint.peakfocus.core.common.ui.FlintEyebrow
 import com.flint.peakfocus.core.common.ui.FlintGlyphs
+import com.flint.peakfocus.core.common.ui.FlintInfoPill
 import com.flint.peakfocus.core.common.ui.FlintMark
 import com.flint.peakfocus.core.common.ui.FlintNavPanel
+import com.flint.peakfocus.core.common.ui.FlintRadioCard
+import com.flint.peakfocus.core.common.ui.FlintSectionTitle
+import com.flint.peakfocus.core.common.ui.FlintSegmented
+import com.flint.peakfocus.core.common.ui.FlintStatusPill
+import com.flint.peakfocus.core.common.ui.FlintStreakEmber
+import com.flint.peakfocus.core.common.ui.FocusStreakCelebrationSheet
 import com.flint.peakfocus.core.common.ui.GhostButton
 import com.flint.peakfocus.core.common.ui.QuietButton
+import com.flint.peakfocus.core.common.ui.StreakFlamePlacement
 import com.flint.peakfocus.core.common.ui.SunArc
-import com.flint.peakfocus.core.model.AppRef
-import com.flint.peakfocus.core.model.BlockRule
-import com.flint.peakfocus.core.model.BreakLevel
+import com.flint.peakfocus.core.common.ui.TodayHero
+import com.flint.peakfocus.core.common.ui.emberMoodFor
 import com.flint.peakfocus.core.history.FocusHistoryText
 import com.flint.peakfocus.core.history.FocusSession
 import com.flint.peakfocus.core.history.FocusSummary
+import com.flint.peakfocus.core.history.HistoryAvailability
+import com.flint.peakfocus.core.model.AppRef
+import com.flint.peakfocus.core.model.BlockRule
+import com.flint.peakfocus.core.model.BreakLevel
+import com.flint.peakfocus.core.model.PomodoroPlan
+import com.flint.peakfocus.core.model.Schedule
 import java.text.DateFormat
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -110,12 +136,18 @@ fun TimerScreen(
     subline: String? = null,
     setupLabel: String? = null,
     onSetup: () -> Unit = {},
+    onOpenRules: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val viewModel: TimerViewModel = viewModel(factory = remember(context) { TimerViewModel.factory(context) })
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val historyViewModel: TimerHistoryViewModel = viewModel(factory = remember(context) { TimerHistoryViewModel.factory(context) })
     val history by historyViewModel.state.collectAsStateWithLifecycle()
+    // Read-only rule projection for Today's "Now", "Up next" and protection pill. The same
+    // Activity-scoped view model serves the Rules tab, so this adds no second store reader.
+    val blocklistViewModel: BlocklistViewModel =
+        viewModel(factory = remember(context) { BlocklistViewModel.factory(context) })
+    val rulesState by blocklistViewModel.rules.collectAsStateWithLifecycle()
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
@@ -153,6 +185,7 @@ fun TimerScreen(
             TimerAppPicker(
                 appsState = state.appsState,
                 initiallySelected = state.draft.apps.map { it.packageName }.toSet(),
+                allowListMode = state.draft.allowListMode,
                 onConfirm = { viewModel.selectApps(it); pickingApps = false },
                 onCancel = { pickingApps = false },
                 modifier = modifier,
@@ -190,6 +223,8 @@ fun TimerScreen(
             subline = subline,
             setupLabel = setupLabel,
             onSetup = onSetup,
+            rulesState = rulesState,
+            onOpenRules = onOpenRules,
             contentPadding = contentPadding,
             onPreset = { id -> viewModel.selectPreset(id); starting = true },
             onStart = { starting = true },
@@ -207,11 +242,19 @@ fun TimerScreen(
             onDuration = viewModel::selectDuration,
             onPreset = viewModel::selectPreset,
             onBreakLevel = viewModel::selectBreakLevel,
+            onPomodoro = viewModel::selectPomodoro,
+            onFocusMinutes = viewModel::selectFocusMinutes,
+            onRestMinutes = viewModel::selectRestMinutes,
+            onRounds = viewModel::selectRounds,
+            onLongRest = viewModel::selectLongRest,
+            onLongRestMinutes = viewModel::selectLongRestMinutes,
+            onLongRestEvery = viewModel::selectLongRestEvery,
             onRetryApps = viewModel::retryApps,
             onStart = viewModel::start,
             onRetryProtection = viewModel::retryStartProtection,
             onSetup = onSetup,
             setupAvailable = setupLabel != null,
+            onAllowListMode = viewModel::selectAllowListMode,
         )
     }
 
@@ -238,12 +281,17 @@ fun TimerScreen(
         )
     }
     state.sessions.firstOrNull { it.id == viewingId }?.let { session ->
+        val allowList = session.targets.allowListMode
         AlertDialog(
             onDismissRequest = { viewingId = null },
-            title = { Text("Selected apps and sites") },
+            title = { Text(if (allowList) "Allowed apps" else "Selected apps and sites") },
             text = {
                 Column {
-                    Text("This selection stays fixed until the timer ends.", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        if (allowList) "These apps stay available until the timer ends. Every other app is blocked."
+                        else "This selection stays fixed until the timer ends.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     LazyColumn(Modifier.heightIn(max = 360.dp)) {
                         items(session.targets.apps.distinctBy { it.packageName }.sortedBy { appLabel(it) }, key = { it.packageName }) { app ->
                             Text(appLabel(app), Modifier.padding(vertical = FlintSpacing.sm))
@@ -260,9 +308,10 @@ fun TimerScreen(
 }
 
 /**
- * The timer's "What rests" picker. [initiallySelected] is the confirmed draft; the screen's
- * header, footer and Add label all derive from the pending selection, so this wrapper must not
- * supply a selection count as [AppPickerScreen.eyebrow].
+ * The timer's target picker. [initiallySelected] is the confirmed draft; the screen's header,
+ * footer and Add label all derive from the pending selection, so this wrapper must not supply a
+ * selection count as [AppPickerScreen.eyebrow]. [allowListMode] only changes the claim, never the
+ * picker's behavior: the same apps are chosen, but they are the ones kept available.
  */
 @Composable
 internal fun TimerAppPicker(
@@ -271,10 +320,12 @@ internal fun TimerAppPicker(
     onConfirm: (List<InstalledApp>) -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
+    allowListMode: Boolean = false,
 ) {
     AppPickerScreen(
         appsState = appsState,
-        title = "What rests",
+        title = if (allowListMode) "What stays available" else "What rests",
+        subtitle = if (allowListMode) "Every other app is blocked while this timer runs." else null,
         multiSelect = true,
         initiallySelected = initiallySelected,
         onConfirm = onConfirm,
@@ -292,6 +343,8 @@ private fun TodayScene(
     subline: String?,
     setupLabel: String?,
     onSetup: () -> Unit,
+    rulesState: RulesUiState,
+    onOpenRules: () -> Unit,
     contentPadding: PaddingValues,
     onPreset: (String) -> Unit,
     onStart: () -> Unit,
@@ -299,8 +352,20 @@ private fun TodayScene(
     onDismiss: () -> Unit,
     modifier: Modifier,
 ) {
+    var showStreakSheet by remember { mutableStateOf(false) }
+    val streak = history?.streak ?: 0
+    val historyKnown = history != null && history.availability != HistoryAvailability.UNAVAILABLE
+    val completedToday = history?.days?.lastOrNull()?.completed?.let { it > 0 } == true
+    val emberMood = emberMoodFor(streak, completedToday)
+
     Box(modifier.fillMaxSize()) {
-        EmberLandscape()
+        // Horizon scene: the reference composition when the copy is short, and a
+        // smaller, lower sun when the setup copy is long enough to reach the horizon.
+        val tightCopy = (subline?.length ?: 0) > 260
+        EmberLandscape(
+            orbCenter = Offset(195f, if (tightCopy) 426f else 470f),
+            orbRadius = if (tightCopy) 50f else 73f,
+        )
         BoxWithConstraints(Modifier.fillMaxSize().padding(contentPadding)) {
             Column(
                 Modifier
@@ -311,8 +376,39 @@ private fun TodayScene(
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column {
-                    Row(Modifier.fillMaxWidth().padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                        FlintEyebrow(remember { todayLabel() }, Modifier.weight(1f))
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        // Derived from the UI clock: a date captured once would go stale
+                        // after midnight while Today stays composed.
+                        FlintEyebrow(todayLabel(state.nowEpochMs), Modifier.weight(1f))
+                        Box(
+                            Modifier
+                                .size(48.dp)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClickLabel = "Show streak details",
+                                    role = Role.Button,
+                                    onClick = { showStreakSheet = true },
+                                )
+                                .semantics {
+                                    // One merged node: the flame itself is silent, so TalkBack
+                                    // hears the count once, with the day singular/zero handled.
+                                    // Unreadable history (null or UNAVAILABLE) stays neutral
+                                    // instead of claiming "no active streak".
+                                    contentDescription = streakBadgeDescription(historyKnown, streak)
+                                }
+                                .testTag("today.streak.ember"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            // Static streak icon on the landing header; the live flame runs in
+                            // the streak sheet only.
+                            FlintStreakEmber(mood = emberMood, size = StreakFlamePlacement.Badge, animate = false)
+                        }
+                        // Brand mark sits at the far right, after the streak flame.
                         FlintMark(Modifier.size(20.dp))
                     }
                     Text(
@@ -329,9 +425,9 @@ private fun TodayScene(
                         )
                     }
                     Column(
-                        Modifier.fillMaxWidth().padding(top = 64.dp),
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(FocusHistoryText.today(history), style = if (history?.days?.lastOrNull()?.focusedMs != null && history.sessions.isNotEmpty())
                             MaterialTheme.typography.displaySmall.merge(FlintNumerals) else MaterialTheme.typography.titleLarge,
@@ -340,7 +436,7 @@ private fun TodayScene(
                         FocusHistoryText.note(history, resources = LocalContext.current.resources)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = FlintPalette.Mist) }
                         Text("Your next session · ${timerDurationLabel(state.draft.durationMinutes)}",
                             style = MaterialTheme.typography.bodySmall, color = FlintPalette.Mist,
-                            modifier = Modifier.padding(top = 12.dp))
+                            modifier = Modifier.padding(top = 4.dp))
                     }
                 }
 
@@ -382,6 +478,264 @@ private fun TodayScene(
                 }
             }
         }
+        if (showStreakSheet) {
+            FocusStreakCelebrationSheet(
+                streak = streak,
+                mood = emberMood,
+                onDismiss = { showStreakSheet = false },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TodayStatsRow(focused: String, next: String?, restingApps: List<AppRef>) {
+    // Values may wrap at large font scales; each column spans the row so labels stay on one baseline.
+    Row(Modifier.fillMaxWidth().padding(top = 2.dp).height(IntrinsicSize.Min), verticalAlignment = Alignment.Top) {
+        Column(
+            Modifier.weight(1f).fillMaxHeight(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            StatValue(focused)
+            Spacer(Modifier.height(5.dp))
+            StatLabel("FOCUSED")
+        }
+        Box(Modifier.width(1.dp).height(34.dp).background(FlintPalette.Divider))
+        Column(
+            Modifier.weight(1f).fillMaxHeight(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            StatValue(next ?: "—")
+            Spacer(Modifier.height(5.dp))
+            StatLabel("NEXT")
+        }
+        Box(Modifier.width(1.dp).height(34.dp).background(FlintPalette.Divider))
+        Column(
+            Modifier.weight(1f).fillMaxHeight(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            if (restingApps.isEmpty()) {
+                Text("—", style = MaterialTheme.typography.titleLarge.merge(FlintNumerals))
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    restingApps.take(3).forEachIndexed { index, app ->
+                        FlintAppTile(
+                            packageName = app.packageName,
+                            label = app.label,
+                            size = 22.dp,
+                            cornerRadius = 7.dp,
+                            resting = true,
+                            modifier = Modifier
+                                .offset(x = (-5 * index).dp)
+                                .zIndex((3 - index).toFloat()),
+                        )
+                    }
+                    if (restingApps.size > 3) {
+                        Text(
+                            "+${restingApps.size - 3}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = FlintPalette.Mist,
+                            modifier = Modifier.padding(start = 5.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(5.dp))
+            StatLabel("RESTING")
+        }
+    }
+}
+
+/**
+ * A stat value: short values ("1h 30m", "9:00 AM", "—") use the serif numeral; longer history
+ * states ("No focus sessions yet", "Focus history unavailable") are sentences, so they wrap in
+ * body text instead of being clipped to one numeral line. Neither form is ever clipped.
+ */
+@Composable
+private fun StatValue(text: String) {
+    if (text.length <= STAT_NUMERAL_MAX_CHARS) {
+        Text(
+            text,
+            style = MaterialTheme.typography.titleLarge.merge(FlintNumerals),
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    } else {
+        Text(
+            text,
+            style = MaterialTheme.typography.bodySmall,
+            color = FlintPalette.Mist,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+}
+
+private const val STAT_NUMERAL_MAX_CHARS = 8
+
+@Composable
+private fun StatLabel(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontSize = 10.5.sp,
+            letterSpacing = 1.6.sp,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+        ),
+        color = FlintPalette.Mist,
+        maxLines = 1,
+    )
+}
+
+/** M03's "Now" rule card: ember wash border, live pill, window progress and resting tiles. */
+@Composable
+private fun TodayNowCard(
+    rule: BlockRule,
+    remainingMinutes: Int?,
+    progress: Float?,
+    nowMinute: Int,
+    onOpenRules: () -> Unit,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .background(FlintPalette.Card)
+            .border(1.dp, FlintPalette.Ember.copy(alpha = 0.3f), RoundedCornerShape(24.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(
+                Modifier.size(36.dp).clip(CircleShape).background(FlintPalette.EmberChip),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(FlintGlyphs.lock, contentDescription = null, tint = FlintPalette.Ember, modifier = Modifier.size(17.dp))
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "${rule.name} · now",
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    nowCardSubtitle(rule, nowMinute),
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = FlintPalette.Mist,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (remainingMinutes != null) {
+                FlintInfoPill("${shortDuration(remainingMinutes)} left")
+            }
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(FlintPalette.Bone.copy(alpha = 0.1f)),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxWidth((progress ?: 0f).coerceIn(0f, 1f))
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(FlintPalette.Ember),
+            )
+        }
+        val apps = rule.targets.takeUnless { it.allowListMode }?.apps?.toList().orEmpty()
+        if (apps.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                apps.take(5).forEach { app ->
+                    FlintAppTile(
+                        packageName = app.packageName,
+                        label = app.label,
+                        size = 36.dp,
+                        cornerRadius = 11.dp,
+                        resting = true,
+                    )
+                }
+                if (apps.size > 5) {
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(FlintPalette.BoneFill),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "+${apps.size - 5}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+                            color = FlintPalette.Mist,
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onOpenRules)
+                        .padding(horizontal = 4.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("View", style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp))
+                    Icon(FlintGlyphs.chevronRight, contentDescription = null, tint = FlintPalette.Bone, modifier = Modifier.size(14.dp))
+                }
+            }
+        }
+    }
+}
+
+/** M03's "Up next" row: calendar/moon glyph, rule name + window, relative start. */
+@Composable
+private fun TodayNextRow(rule: BlockRule, nowMinute: Int, onClick: () -> Unit) {
+    val start = rule.schedule?.startMinuteOfDay
+    // "in 5h" is weekday math: a dated one-time start can be any distance ahead, so its row
+    // names the date in the summary line instead of guessing a relative time.
+    val relative = if (rule.schedule?.date != null) null else start?.let { minutesUntil(it, nowMinute) }?.let(::relativeStartLabel)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(FlintPalette.BoneFaint.copy(alpha = 0.7f))
+            .border(1.dp, FlintPalette.Hairline, RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        val startMinute = rule.schedule?.startMinuteOfDay
+        Icon(
+            if (startMinute == null || startMinute >= 18 * 60) FlintGlyphs.moon else FlintGlyphs.calendar,
+            contentDescription = null,
+            tint = FlintPalette.Mist,
+            modifier = Modifier.size(18.dp),
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(rule.name, style = MaterialTheme.typography.titleSmall.copy(fontSize = 14.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                "${scheduleSummary(rule.schedule)} · ${timerBreakLabel(rule.breakLevel)} · ${targetsSummary(rule.targets)}",
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                color = FlintPalette.Mist,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (relative != null) {
+            Text(
+                relative,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+                color = FlintPalette.Mist,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -400,6 +754,16 @@ internal fun StartFocusSheet(
     onRetryProtection: () -> Unit,
     onSetup: () -> Unit,
     setupAvailable: Boolean = true,
+    // F01 Pomodoro plan controls; defaults keep the plain-Timer call sites unchanged.
+    onPomodoro: (Boolean) -> Unit = {},
+    onFocusMinutes: (Int) -> Unit = {},
+    onRestMinutes: (Int) -> Unit = {},
+    onRounds: (Int) -> Unit = {},
+    onLongRest: (Boolean) -> Unit = {},
+    onLongRestMinutes: (Int) -> Unit = {},
+    onLongRestEvery: (Int) -> Unit = {},
+
+    onAllowListMode: (Boolean) -> Unit = {},
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -430,61 +794,147 @@ internal fun StartFocusSheet(
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = FlintSpacing.gutter)
+                .padding(horizontal = 20.dp)
                 .padding(bottom = 16.dp),
         ) {
             Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Start focus", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+                Text("Start focus", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
                 FlintCircleButton(onClick = onDismiss, contentDescription = "Close", size = 44.dp, filled = true) {
                     Icon(FlintGlyphs.close, contentDescription = null, modifier = Modifier.size(16.dp))
                 }
             }
 
-            Row(Modifier.fillMaxWidth().padding(top = 30.dp), verticalAlignment = Alignment.CenterVertically) {
+            val plan = draftPomodoroPlan(state.draft)
+            if (plan == null) Row(Modifier.fillMaxWidth().padding(top = 22.dp), verticalAlignment = Alignment.CenterVertically) {
                 FlintCircleButton(
                     onClick = { choices.lastOrNull { it < minutes }?.let(onDuration) },
                     contentDescription = "Less time",
+                    size = 52.dp,
+                    filled = false,
                     enabled = state.canEdit && choices.any { it < minutes },
-                ) { Icon(FlintGlyphs.minus, contentDescription = null, modifier = Modifier.size(18.dp)) }
-                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.Bottom) {
+                ) { Icon(FlintGlyphs.minus, contentDescription = null, modifier = Modifier.size(20.dp)) }
+                Column(
+                    Modifier.weight(1f),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     val big = if (minutes < 60 || minutes % 60 != 0) minutes.toString() else (minutes / 60).toString()
-                    val unit = if (minutes < 60 || minutes % 60 != 0) "min" else if (minutes == 60) "hour" else "hours"
-                    Text(if (minutes >= 60 && minutes % 60 != 0) timerDurationLabel(minutes) else big,
-                        style = MaterialTheme.typography.displayMedium.merge(FlintNumerals))
+                    Text(
+                        if (minutes >= 60 && minutes % 60 != 0) timerDurationLabel(minutes) else big,
+                        style = MaterialTheme.typography.displayLarge.copy(fontSize = 88.sp, lineHeight = 92.sp).merge(FlintNumerals),
+                        maxLines = 1,
+                    )
                     if (!(minutes >= 60 && minutes % 60 != 0)) {
-                        Text(unit, style = MaterialTheme.typography.bodyMedium, color = FlintPalette.Mist,
-                            modifier = Modifier.padding(start = 8.dp, bottom = 10.dp))
+                        FlintEyebrow("Minutes")
                     }
                 }
                 FlintCircleButton(
                     onClick = { choices.firstOrNull { it > minutes }?.let(onDuration) },
                     contentDescription = "More time",
+                    size = 52.dp,
                     enabled = state.canEdit && choices.any { it > minutes },
-                ) { Icon(FlintGlyphs.plus, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                ) { Icon(FlintGlyphs.plus, contentDescription = null, modifier = Modifier.size(20.dp)) }
             }
-            Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(25, 45, 60, 90).forEach { choice ->
+
+            if (plan == null) Row(
+                Modifier.fillMaxWidth().padding(top = 18.dp).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                timerPresets.filterNot { it.detox }.forEach { preset ->
+                    val selected = state.draft.presetId == preset.id && minutes == preset.minutes
                     FlintChip(
-                        onClick = { onDuration(choice) },
-                        selected = minutes == choice,
+                        onClick = { onPreset(preset.id) },
+                        selected = selected,
                         enabled = state.canEdit,
-                        height = 44.dp,
-                        modifier = Modifier.weight(1f).semantics { contentDescription = "$choice minutes" },
-                    ) { FlintChipText(choice.toString()) }
+                        height = 38.dp,
+                    ) {
+                        FlintChipText(preset.name)
+                        FlintChipText(timerDurationLabel(preset.minutes), color = if (selected) FlintPalette.Mist else FlintPalette.Mist)
+                    }
                 }
             }
 
-            FlintNavPanel(
-                title = if (state.draft.apps.isEmpty()) "Choose what rests" else "Block ${state.draft.apps.size} ${if (state.draft.apps.size == 1) "app" else "apps"}",
-                subtitle = when {
-                    state.appsState is InstalledAppsUiState.Loading && state.appsError == null -> "Loading apps…"
-                    state.draft.apps.isEmpty() -> "Pick the apps you want a break from"
-                    else -> appSummary(state.draft.apps)
-                },
-                onClick = onPickApps,
-                enabled = state.canEdit && state.appsState is InstalledAppsUiState.Ready,
-                modifier = Modifier.padding(top = 28.dp),
+            val draftApps = state.draft.apps.toList()
+            val allowListMode = state.draft.allowListMode
+            val appsNoun = if (draftApps.size == 1) "app" else "apps"
+            FlintCard(
+                modifier = Modifier.padding(top = 20.dp),
+                onClick = if (state.canEditApps && state.appsState is InstalledAppsUiState.Ready) onPickApps else null,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            when {
+                                draftApps.isEmpty() && allowListMode -> "Choose apps to allow"
+                                draftApps.isEmpty() -> "Choose what rests"
+                                allowListMode -> "${draftApps.size} $appsNoun allowed"
+                                else -> "${draftApps.size} $appsNoun resting"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            when {
+                                state.appsState is InstalledAppsUiState.Loading && state.appsError == null -> "Loading apps…"
+                                state.recoveryProtectionLocked -> "Locked for streak recovery"
+                                draftApps.isEmpty() && allowListMode -> "Tap to choose the apps that stay available"
+                                draftApps.isEmpty() -> "Tap to choose the apps you want a break from"
+                                else -> "Tap to change apps"
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = FlintPalette.Mist,
+                        )
+                    }
+                    Icon(FlintGlyphs.chevronRight, contentDescription = null, tint = FlintPalette.Mist, modifier = Modifier.size(16.dp))
+                }
+                if (draftApps.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        draftApps.take(6).forEach { app ->
+                            FlintAppTile(packageName = app.packageName, label = app.label, size = 36.dp, cornerRadius = 11.dp,
+                                resting = !allowListMode)
+                        }
+                        if (draftApps.size > 6) {
+                            Box(
+                                Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(FlintPalette.BoneFill),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "+${draftApps.size - 6}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+                                    color = FlintPalette.Mist,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            // Placed outside the tappable card so choosing a mode never opens the picker.
+            FlintSegmented(
+                options = listOf(false to "Block list", true to "Allow list"),
+                selected = allowListMode,
+                onSelect = onAllowListMode,
+                enabled = state.canEditApps,
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
             )
+            Text(
+                if (allowListMode) "Every other app is blocked while this runs. Calling, Home, Settings and Flint stay available."
+                else "Only the apps above are blocked. Calling, Home, Settings and Flint stay available.",
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                color = FlintPalette.Mist,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+            if (state.recoveryProtectionLocked) {
+                Text(
+                    state.recoveryProtectedAppsLabel
+                        ?: "Recovery protection is locked to your established apps.",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = FlintPalette.Ember,
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .testTag("timer.recovery.protection.lock"),
+                )
+            }
             state.appsError?.let {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(it, color = FlintPalette.Danger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
@@ -492,41 +942,44 @@ internal fun StartFocusSheet(
                 }
             }
 
-            FlintEyebrow("Break level", Modifier.padding(top = 30.dp))
-            BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 10.dp).selectableGroup()) {
-                // Measure the actual scaled type, including Android's nonlinear font scaling.
-                // Keep the three cards only while every complete level name fits its column.
-                val measurer = rememberTextMeasurer()
-                val titleStyle = MaterialTheme.typography.titleSmall
-                val widestTitle = BreakLevel.entries.maxOf { level ->
-                    measurer.measure(AnnotatedString(timerBreakLabel(level)), titleStyle, softWrap = false).size.width
-                }
-                val cardWidth = with(LocalDensity.current) { widestTitle.toDp() } + 24.dp + 1.dp
-                val card: @Composable (BreakLevel, Modifier) -> Unit = { level, cardModifier ->
-                    FlintChoiceCard(
+            PomodoroDraftSection(
+                draft = state.draft,
+                enabled = state.canEdit,
+                plan = plan,
+                onPomodoro = onPomodoro,
+                onFocusMinutes = onFocusMinutes,
+                onRestMinutes = onRestMinutes,
+                onRounds = onRounds,
+                onLongRest = onLongRest,
+                onLongRestMinutes = onLongRestMinutes,
+                onLongRestEvery = onLongRestEvery,
+            )
+
+            FlintSectionTitle("Break level", Modifier.padding(top = 22.dp))
+            Column(
+                Modifier.fillMaxWidth().padding(top = 10.dp).selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                BreakLevel.entries.forEach { level ->
+                    FlintRadioCard(
                         title = timerBreakLabel(level),
                         hint = timerBreakHint(level),
                         selected = state.draft.breakLevel == level,
                         onClick = { onBreakLevel(level) },
                         enabled = state.canEdit,
-                        modifier = cardModifier,
+                        tag = when (level) {
+                            BreakLevel.EASY -> "Flexible"
+                            BreakLevel.HARDER -> "Recommended"
+                            BreakLevel.HARDCORE -> "Free in Flint"
+                        },
                     )
-                }
-                if (maxWidth >= cardWidth * BreakLevel.entries.size + 16.dp) {
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Max), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        BreakLevel.entries.forEach { level -> card(level, Modifier.weight(1f).fillMaxHeight()) }
-                    }
-                } else {
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        BreakLevel.entries.forEach { level -> card(level, Modifier.fillMaxWidth()) }
-                    }
                 }
             }
             Text(
                 timerBreakDisclosure(state.draft.breakLevel),
                 style = MaterialTheme.typography.bodySmall,
                 color = FlintPalette.Mist,
-                modifier = Modifier.padding(top = 12.dp).heightIn(min = 38.dp),
+                modifier = Modifier.padding(top = 10.dp).heightIn(min = 38.dp),
             )
 
             FlintEyebrow("Longer breaks", Modifier.padding(top = 18.dp))
@@ -567,12 +1020,39 @@ internal fun StartFocusSheet(
                     if (setupAvailable) TextButton(onClick = onSetup, enabled = !state.busy) { Text("Check setup") }
                 }
             }
+            val footerPlan = draftPomodoroPlan(state.draft)
+            if (footerPlan != null) {
+                Text(
+                    pomodoroDisclosure(footerPlan),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FlintPalette.Mist,
+                    modifier = Modifier.padding(bottom = 10.dp).semantics(mergeDescendants = true) { },
+                )
+            }
+            // A plan that lost its long-rest interval must say why Begin is disabled, rather
+            // than silently falling back to the plain duration controls.
+            pomodoroDraftError(state.draft)?.takeIf { footerPlan == null }?.let { problem ->
+                Text(
+                    problem,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FlintPalette.Danger,
+                    modifier = Modifier.padding(bottom = 10.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            if (state.draft.breakLevel == BreakLevel.HARDCORE && footerPlan != null) {
+                Column(Modifier.padding(bottom = 10.dp)) { HardcoreCommitmentDisclosure() }
+            }
             EmberButton(
-                if (state.busy) "Starting…" else "Begin ${timerDurationLabel(minutes)}",
+                if (state.busy) "Starting…" else if (footerPlan != null)
+                    "Begin · ${footerPlan.rounds} × ${footerPlan.focusMinutes}m" else "Begin ${timerDurationLabel(minutes)}",
                 onStart,
                 enabled = state.canStart && state.startPrerequisite == null,
             )
-            val hint = if (state.draft.apps.isEmpty()) "Choose what rests first." else null
+            val hint = when {
+                state.draft.apps.isEmpty() && state.draft.allowListMode -> "Choose at least one app to allow."
+                state.draft.apps.isEmpty() -> "Choose what rests first."
+                else -> null
+            }
             if (hint != null) {
                 Text(hint, style = MaterialTheme.typography.bodySmall,
                     color = if (state.error != null) FlintPalette.Danger else FlintPalette.Mist,
@@ -580,6 +1060,111 @@ internal fun StartFocusSheet(
             }
         }
     }
+}
+
+/** F01 — the Pomodoro plan picker. Rests are disclosed as part of the commitment (§1/§6). */
+@Composable
+private fun PomodoroDraftSection(
+    draft: TimerDraft,
+    enabled: Boolean,
+    plan: PomodoroPlan?,
+    onPomodoro: (Boolean) -> Unit,
+    onFocusMinutes: (Int) -> Unit,
+    onRestMinutes: (Int) -> Unit,
+    onRounds: (Int) -> Unit,
+    onLongRest: (Boolean) -> Unit,
+    onLongRestMinutes: (Int) -> Unit,
+    onLongRestEvery: (Int) -> Unit,
+) {
+    FlintSectionTitle("Pomodoro", Modifier.padding(top = 22.dp))
+    Row(
+        Modifier.fillMaxWidth().padding(top = 10.dp).horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        FlintChip(onClick = { onPomodoro(false) }, selected = !draft.pomodoro, enabled = enabled, height = 38.dp) {
+            FlintChipText("Single session")
+            FlintChipText(timerDurationLabel(draft.durationMinutes), color = FlintPalette.Mist)
+        }
+        FlintChip(onClick = { onPomodoro(true) }, selected = draft.pomodoro, enabled = enabled, height = 38.dp) {
+            FlintChipText("Repeated rounds")
+            if (plan != null) FlintChipText(timerDurationLabel((plan.totalMs / 60_000L).toInt()), color = FlintPalette.Mist)
+        }
+    }
+    if (!draft.pomodoro) {
+        Text(
+            "One focus block. Choose repeated rounds for a focus/rest chain.",
+            style = MaterialTheme.typography.bodySmall,
+            color = FlintPalette.Mist,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        return
+    }
+    PomodoroChoiceRow("Focus minutes", POMODORO_FOCUS_CHOICES, draft.focusMinutes, enabled, onFocusMinutes)
+    PomodoroChoiceRow("Rest minutes", POMODORO_REST_CHOICES, draft.restMinutes, enabled, onRestMinutes)
+    PomodoroChoiceRow("Rounds", PomodoroPlan.roundChoices, draft.rounds, enabled, onRounds)
+    Row(
+        Modifier.fillMaxWidth().padding(top = 12.dp).horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        FlintChip(onClick = { onLongRest(draft.longRestMinutes == null) },
+            selected = draft.longRestMinutes != null,
+            // A set long rest stays switchable off even when the round count no longer fits it.
+            enabled = enabled && longRestToggleEnabled(draft), height = 36.dp) {
+            FlintChipText(if (draft.longRestMinutes == null) "Add a long rest" else "No long rest")
+        }
+    }
+    draft.longRestMinutes?.let { longMinutes ->
+        PomodoroChoiceRow("Long rest minutes",
+            POMODORO_LONG_REST_CHOICES.filter { it >= draft.restMinutes }, longMinutes, enabled, onLongRestMinutes)
+        PomodoroChoiceRow("Long rest every", (2 until draft.rounds).toList(), draft.longRestEvery ?: 2, enabled, onLongRestEvery)
+    }
+    plan?.let {
+        Text(
+            pomodoroDisclosure(it),
+            style = MaterialTheme.typography.bodySmall,
+            color = FlintPalette.Mist,
+            modifier = Modifier.padding(top = 10.dp),
+        )
+    }
+}
+
+@Composable
+private fun PomodoroChoiceRow(
+    label: String,
+    values: List<Int>,
+    selected: Int,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    if (values.isEmpty()) return
+    FlintEyebrow(label, Modifier.padding(top = 12.dp))
+    Row(
+        Modifier.fillMaxWidth().padding(top = 8.dp).horizontalScroll(rememberScrollState()).selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        values.forEach { value ->
+            FlintChip(onClick = { onSelect(value) }, selected = value == selected, enabled = enabled, height = 34.dp) {
+                FlintChipText(value.toString())
+            }
+        }
+    }
+}
+
+internal val POMODORO_FOCUS_CHOICES: List<Int> =
+    listOf(5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 75, 90, 100, 120)
+internal val POMODORO_REST_CHOICES: List<Int> = listOf(1, 2, 3, 5, 8, 10, 15, 20, 30, 45, 60)
+internal val POMODORO_LONG_REST_CHOICES: List<Int> = listOf(5, 10, 15, 20, 25, 30, 45, 60)
+
+/**
+ * The start disclosure (§1, §6): the plan, that rests are planned and part of the commitment,
+ * that the tier covers the whole chain, and that there is no skip or extend operation.
+ */
+internal fun pomodoroDisclosure(plan: PomodoroPlan): String {
+    val long = plan.longRestMinutes?.let { " and a $it-minute long rest every ${plan.longRestEvery} rounds" } ?: ""
+    val total = timerDurationLabel((plan.totalMs / 60_000L).toInt().coerceAtLeast(1))
+    return "${plan.rounds} focus rounds of ${plan.focusMinutes} minutes with " +
+        "${plan.restMinutes}-minute rests$long. Rests are planned and part of the commitment; " +
+        "your break level applies to the whole chain ($total). You cannot skip, shorten or extend a round."
 }
 
 /** E06 — a running timer: the ember travels its arc, breath rings around it. */
@@ -617,14 +1202,18 @@ internal fun SessionScene(
                 .padding(horizontal = FlintSpacing.gutter),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Row(Modifier.fillMaxWidth().padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                FlintEyebrow(session.name, Modifier.weight(1f))
-                TextButton(onClick = onViewApps) {
-                    FlintEyebrow("${session.targets.apps.size} ${if (session.targets.apps.size == 1) "app" else "apps"} " +
-                        if (arming is TimerArmingState.Armed && arming.ruleId == session.id) "resting" else "selected")
-                }
+            Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                FlintStatusPill(text = session.name, emphasized = true, dot = true)
+                Spacer(Modifier.weight(1f))
+                FlintStatusPill(
+                    text = timerBreakLabel(session.breakLevel),
+                    emphasized = session.breakLevel == BreakLevel.HARDCORE,
+                )
             }
-            if (others > 0) FlintEyebrow("+$others more configured", color = FlintPalette.Stone)
+            if (others > 0) {
+                Spacer(Modifier.height(6.dp))
+                FlintEyebrow("+$others more configured", color = FlintPalette.Stone)
+            }
             TimerArmingNotice(arming, onRetryProtection, onSetup, enabled, setupAvailable)
             if (deadline != null) {
                 val remaining = timerCountdown(deadline - nowEpochMs)
@@ -635,41 +1224,154 @@ internal fun SessionScene(
                     color = if (armed) FlintPalette.Bone else FlintPalette.Mist,
                     style = MaterialTheme.typography.displayLarge.merge(FlintNumerals),
                     maxLines = 1,
-                    modifier = Modifier.padding(top = if (armed) 26.dp else 8.dp).semantics {
+                    modifier = Modifier.padding(top = if (armed) 22.dp else 8.dp).semantics {
                         contentDescription = if (armed) "$remaining remaining" else "$remaining remaining in saved plan"
                     },
                 )
+                session.pomodoro?.let { plan ->
+                    pomodoroCardLine(plan, (plan.totalMs - (deadline - nowEpochMs).coerceAtLeast(0L)).coerceAtLeast(0L))
+                        ?.let { line ->
+                            Text(
+                                line,
+                                style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp),
+                                color = if (armed) FlintPalette.Bone else FlintPalette.Mist,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth().padding(top = 10.dp).semantics {
+                                    contentDescription = line
+                                },
+                            )
+                        }
+                }
                 Text(
-                    "ends at ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(deadline))}",
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize * (14f / 13f)),
+                    if (session.pomodoro != null)
+                        "chain ends at ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(deadline))}" +
+                            (start?.let { " · ${sessionLengthLabel(it, deadline)} committed" } ?: "")
+                    else "ends at ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(deadline))}" +
+                        (start?.let { " · ${sessionLengthLabel(it, deadline)} session" } ?: ""),
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 14.sp),
                     color = FlintPalette.Mist,
+                    textAlign = TextAlign.Center,
                     modifier = Modifier.padding(top = 10.dp),
                 )
             } else {
                 Text("No end time", style = MaterialTheme.typography.headlineLarge, modifier = Modifier.padding(top = 40.dp))
             }
             Spacer(Modifier.weight(1f))
-            if (armed) Text("Breathe with the light.", style = MaterialTheme.typography.titleLarge.copy(fontSize = MaterialTheme.typography.titleLarge.fontSize * (17f / 22f)),
-                color = FlintPalette.SoftBone, modifier = Modifier.padding(bottom = 64.dp))
+            if (armed) {
+                Text(
+                    "Breathe with the light.",
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 17.sp),
+                    color = FlintPalette.SoftBone,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(bottom = 20.dp),
+                )
+            }
+            SessionRestCard(
+                session = session,
+                armed = armed,
+                canEnd = canEnd,
+                enabled = enabled,
+                onEnd = onEnd,
+                onViewApps = onViewApps,
+            )
+        }
+    }
+}
+
+/** M06's floating rest card: resting tiles, the lock line and the one exit affordance. */
+@Composable
+private fun SessionRestCard(
+    session: BlockRule,
+    armed: Boolean,
+    canEnd: Boolean,
+    enabled: Boolean,
+    onEnd: () -> Unit,
+    onViewApps: () -> Unit,
+) {
+    val apps = session.targets.apps.toList()
+    val allowList = session.targets.allowListMode
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(bottom = 12.dp)
+            .clip(RoundedCornerShape(26.dp))
+            .background(FlintPalette.Card.copy(alpha = 0.92f))
+            .border(1.dp, FlintPalette.Divider, RoundedCornerShape(26.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (apps.isNotEmpty()) {
             Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 12.dp)
-                    .background28()
-                    .padding(start = 18.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+                Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(FlintGlyphs.lock, contentDescription = null, tint = FlintPalette.Mist, modifier = Modifier.size(20.dp))
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(timerBreakLabel(session.breakLevel), style = MaterialTheme.typography.titleSmall.copy(fontSize = MaterialTheme.typography.titleSmall.fontSize * (14f / 15f)))
-                    Text(timerExitHint(session),
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize * (12f / 13f)),
-                        color = FlintPalette.Mist)
+                apps.take(5).forEach { app ->
+                    FlintAppTile(
+                        packageName = app.packageName,
+                        label = app.label,
+                        size = 32.dp,
+                        cornerRadius = 10.dp,
+                        // Never show "resting" unless arming confirmed real enforcement.
+                        resting = armed && !allowList,
+                    )
                 }
-                if (canEnd) GhostButton("End session", onEnd, enabled = enabled)
+                if (apps.size > 5) {
+                    Box(
+                        Modifier.size(32.dp).clip(RoundedCornerShape(10.dp)).background(FlintPalette.BoneFill),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "+${apps.size - 5}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+                            color = FlintPalette.Mist,
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (allowList) "Allow list · ${apps.size} ${if (apps.size == 1) "app" else "apps"} allowed"
+                    else "${apps.size} ${if (apps.size == 1) "app" else "apps"} ${if (armed) "resting" else "selected"}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = FlintPalette.Mist,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onViewApps)
+                        .padding(vertical = 6.dp, horizontal = 4.dp),
+                )
             }
         }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(FlintPalette.Hairline))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    when {
+                        !armed && allowList -> "Allow list selected · protection not confirmed"
+                        !armed -> "Focus timer · protection not confirmed"
+                        allowList -> "Every other app is blocked"
+                        else -> "Locked until it ends"
+                    },
+                    style = MaterialTheme.typography.titleSmall.copy(fontSize = 14.sp),
+                )
+                Text(
+                    if (session.breakLevel == BreakLevel.HARDCORE) "Flint can’t be deleted while Hardcore runs."
+                    else timerExitHint(session),
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = FlintPalette.Mist,
+                )
+            }
+            if (canEnd) GhostButton("End session", onEnd, enabled = enabled)
+        }
+    }
+}
+
+/** "45 min session" / "1h 30m session" from the persisted start and deadline. */
+private fun sessionLengthLabel(start: Long, deadline: Long): String {
+    val minutes = ((deadline - start) / 60_000L).toInt().coerceAtLeast(1)
+    return if (minutes >= 60) {
+        if (minutes % 60 == 0) "${minutes / 60}h" else "${minutes / 60}h ${minutes % 60}m"
+    } else {
+        "$minutes min"
     }
 }
 
@@ -720,24 +1422,100 @@ private fun CompleteScene(
     Box(modifier.fillMaxSize()) {
         EmberLandscape(horizonOffset = 8f, orbCenter = null, showsMist = false)
         SunArc(1f, complete = true)
+        // Board: title up top, stats and actions low beneath the ridges, clear of the set sun.
+        // At least screen-tall so the spacer can push them down; still scrolls at large type.
+        BoxWithConstraints(Modifier.fillMaxSize().padding(contentPadding)) {
+        val viewport = maxHeight
         Column(
-            Modifier.fillMaxSize().padding(contentPadding).verticalScroll(rememberScrollState()).padding(horizontal = FlintSpacing.gutter),
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = viewport)
+                .padding(horizontal = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            FlintEyebrow("${session.name} · Complete", Modifier.padding(top = 52.dp))
-            Text("The ember has set.", style = MaterialTheme.typography.headlineLarge, textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 18.dp))
-            Text("${FocusHistoryText.duration(session.focusedMs)} focused", style = MaterialTheme.typography.bodyMedium,
-                    color = FlintPalette.Mist, modifier = Modifier.padding(top = 10.dp))
-            Text("Today · ${FocusHistoryText.today(summary)}", style = MaterialTheme.typography.bodyMedium,
-                color = FlintPalette.Mist, modifier = Modifier.padding(top = 10.dp))
-            session.breaks?.let { Text(FocusHistoryText.breaks(it), modifier = Modifier.padding(top = 10.dp)) }
-            session.opensIntercepted?.let { Text(FocusHistoryText.opensStopped(it), modifier = Modifier.padding(top = 10.dp)) }
-            FocusHistoryText.note(summary, resources = LocalContext.current.resources)?.let { Text(it, style = MaterialTheme.typography.bodySmall,
-                color = FlintPalette.Mist, modifier = Modifier.padding(top = 10.dp)) }
-            Spacer(Modifier.height(48.dp))
+            FlintStatusPill(
+                "${session.name} · Complete".uppercase(),
+                emphasized = false,
+                modifier = Modifier.padding(top = 54.dp),
+            )
+            Text(
+                "The ember has set.",
+                style = MaterialTheme.typography.headlineLarge,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 18.dp),
+            )
+            Text(
+                "${FocusHistoryText.duration(session.focusedMs)} focused",
+                style = MaterialTheme.typography.bodyMedium,
+                color = FlintPalette.Mist,
+                modifier = Modifier.padding(top = 10.dp),
+            )
+            // F01 §7: the rounds this history proves — a committed completion proves all of them.
+            FocusHistoryText.rounds(session)?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FlintPalette.Mist,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            session.breaks?.let { Text(FocusHistoryText.breaks(it), color = FlintPalette.Mist, modifier = Modifier.padding(top = 6.dp)) }
+            Spacer(Modifier.weight(1f).heightIn(min = 26.dp))
+            CompleteStatsRow(session = session, summary = summary)
+            FocusHistoryText.note(summary, resources = LocalContext.current.resources)?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FlintPalette.Mist,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 14.dp),
+                )
+            }
+            Spacer(Modifier.height(24.dp))
             BoneButton("Done", onDone)
-            QuietButton("Start another", onAgain, modifier = Modifier.padding(top = 8.dp, bottom = 12.dp))
+            QuietButton("Go again", onAgain, modifier = Modifier.padding(top = 8.dp, bottom = 12.dp))
+        }
+        }
+    }
+}
+
+/** M08's three quiet stat tiles — only the facts this session actually recorded. */
+@Composable
+private fun CompleteStatsRow(session: FocusSession, summary: FocusSummary?) {
+    val stats = buildList {
+        add("TODAY" to FocusHistoryText.today(summary))
+        session.opensIntercepted?.let { add("STOPPED" to it.toString()) }
+        session.breaks?.let { add("BREAKS" to it.toString()) }
+    }.take(3)
+    if (stats.isEmpty()) return
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        stats.forEach { (label, value) ->
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(FlintPalette.Card.copy(alpha = 0.7f))
+                    .border(1.dp, FlintPalette.Divider, RoundedCornerShape(20.dp))
+                    .padding(horizontal = 6.dp, vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(value, style = MaterialTheme.typography.titleLarge.merge(FlintNumerals), maxLines = 1)
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
+                        letterSpacing = 1.4.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                    ),
+                    color = FlintPalette.Mist,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -745,8 +1523,56 @@ private fun CompleteScene(
 private val todayPresets: List<TimerPreset>
     get() = listOf("deep-study", "reading", "workout").mapNotNull { id -> timerPresets.firstOrNull { it.id == id } }
 
-private fun todayLabel(): String =
-    SimpleDateFormat("EEEE · d MMMM", Locale.getDefault()).format(Date())
+private fun todayLabel(nowEpochMs: Long): String =
+    SimpleDateFormat("EEEE · d MMMM", Locale.getDefault()).format(Date(nowEpochMs))
+
+internal fun localMinuteOfDay(epochMs: Long): Int {
+    val calendar = Calendar.getInstance().apply { timeInMillis = epochMs }
+    return calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE)
+}
+
+/** Minutes until [target] minute-of-day, wrapping into tomorrow. */
+private fun minutesUntil(target: Int, now: Int): Int = ((target - now) % 1440 + 1440) % 1440
+
+/** Minutes left in [schedule]'s active window, or null when the rule is not inside one. */
+internal fun scheduleMinutesLeft(schedule: Schedule?, now: Int): Int? {
+    val s = schedule ?: return null
+    val start = s.startMinuteOfDay
+    val end = s.endMinuteOfDay
+    if (start !in 0..1439 || end !in 0..1439 || start == end) return null
+    return when {
+        start < end -> if (now in start until end) end - now else null
+        now >= start -> 1440 - now + end
+        now < end -> end - now
+        else -> null
+    }
+}
+
+/** Fraction of the active schedule window elapsed, for the Now card's hairline meter. */
+private fun scheduleProgress(schedule: Schedule?, now: Int): Float? {
+    val left = scheduleMinutesLeft(schedule, now) ?: return null
+    val s = schedule ?: return null
+    val start = s.startMinuteOfDay
+    val end = s.endMinuteOfDay
+    val total = if (start < end) end - start else 1440 - start + end
+    if (total <= 0) return null
+    return ((total - left).toFloat() / total).coerceIn(0f, 1f)
+}
+
+internal fun shortDuration(minutes: Int): String =
+    if (minutes >= 60) "${minutes / 60}h ${minutes % 60}m" else "${minutes}m"
+
+private fun relativeStartLabel(minutes: Int): String =
+    if (minutes < 60) "in ${minutes}m" else "in ${minutes / 60}h"
+
+private fun nowCardSubtitle(rule: BlockRule, now: Int): String {
+    val parts = mutableListOf(timerBreakLabel(rule.breakLevel))
+    val end = rule.schedule?.endMinuteOfDay
+    if (end != null) parts += "until ${formatMinuteOfDay(end)}"
+    val apps = rule.targets.apps.size
+    if (apps > 0) parts += "$apps ${if (apps == 1) "app" else "apps"} resting"
+    return parts.joinToString(" · ")
+}
 
 /** Timer rule ids carry no start time, so the arc derives it from the persisted rule when it can. */
 private fun BlockRule.createdAtEpochMsOrNull(): Long? = timerStartEpochMs(this)
@@ -771,9 +1597,9 @@ private fun timerBreakLabel(level: BreakLevel): String = when (level) {
 }
 
 private fun timerBreakHint(level: BreakLevel): String = when (level) {
-    BreakLevel.EASY -> "Breaks any time"
-    BreakLevel.HARDER -> "Breaks take friction"
-    BreakLevel.HARDCORE -> "No breaks"
+    BreakLevel.EASY -> "Stop any time."
+    BreakLevel.HARDER -> "No early stop. Breaks wait a few minutes."
+    BreakLevel.HARDCORE -> "No breaks, no stop, can’t delete Flint until it ends."
 }
 
 private fun timerBreakDisclosure(level: BreakLevel): String = when (level) {
@@ -788,3 +1614,16 @@ private fun timerExitHint(rule: BlockRule): String = when {
     rule.breakLevel == BreakLevel.HARDCORE -> "Expiry or an available Emergency Pass"
     else -> "Hold to end early"
 }
+
+/**
+ * TalkBack label for the Today streak badge. One node announces the count once.
+ * Unreadable history stays neutral instead of claiming "no active streak".
+ */
+internal fun streakBadgeLabel(streak: Int): String = when {
+    streak <= 0 -> "No active focus streak"
+    streak == 1 -> "Focus streak, 1 day"
+    else -> "Focus streak, $streak days"
+}
+
+internal fun streakBadgeDescription(historyKnown: Boolean, streak: Int): String =
+    if (historyKnown) streakBadgeLabel(streak) else "Focus streak"

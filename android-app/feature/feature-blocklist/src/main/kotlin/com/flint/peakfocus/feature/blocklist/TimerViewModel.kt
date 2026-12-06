@@ -16,6 +16,8 @@ import com.flint.peakfocus.core.datastore.EditorCommitmentState
 import com.flint.peakfocus.core.datastore.TimerStartResult
 import com.flint.peakfocus.core.datastore.HarderWaitStore
 import com.flint.peakfocus.core.datastore.ProtectionClock
+import com.flint.peakfocus.core.history.FocusHistoryBridge
+import com.flint.peakfocus.core.history.StreakRecoveryProtection
 import com.flint.peakfocus.core.model.AccessClockStamp
 import com.flint.peakfocus.core.model.StorageState
 import com.flint.peakfocus.blocking.engine.HarderWaitPolicy
@@ -24,10 +26,14 @@ import com.flint.peakfocus.core.model.AppRef
 import com.flint.peakfocus.core.model.BlockRule
 import com.flint.peakfocus.core.model.BreakLevel
 import com.flint.peakfocus.core.model.EnforcementSignals
+import com.flint.peakfocus.core.model.PomodoroPlan
 import com.flint.peakfocus.blocking.overlay.ProtectionStatus
 import com.flint.peakfocus.blocking.overlay.ProtectionStatusHub
 import com.flint.peakfocus.permissions.AccessibilityPermission
+import com.flint.peakfocus.permissions.OverlayPermission
 import com.flint.peakfocus.permissions.UsageAccess
+import java.time.Instant
+import java.time.ZoneId
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -59,6 +65,9 @@ internal class TimerViewModel(
     private val livePathA: () -> Boolean = { false },
     private val requestEvaluation: () -> Unit = {},
     private val diagnostic: (String) -> Unit = {},
+    private val recoveryProtection: () -> StreakRecoveryProtection.BoundProfile? = { null },
+    private val onRecoveryEnforcementBroken: () -> Unit = {},
+    private val zone: () -> ZoneId = { ZoneId.systemDefault() },
 ) : ViewModel() {
     private val state = MutableStateFlow(TimerUiState(nowEpochMs = now()))
     val uiState: StateFlow<TimerUiState> = state.asStateFlow()
@@ -109,7 +118,13 @@ internal class TimerViewModel(
         if (!clockReady) return
         if (permissionsJob?.isActive == true) return
         if (!force) {
-            val interval = if (state.value.arming is TimerArmingState.Armed) 10_000L else 1_000L
+            // Recovery freezes require Accessibility; poll permission loss quickly so Armed
+            // cannot linger after a mid-challenge revoke.
+            val interval = when {
+                state.value.recoveryProtectionLocked -> 1_000L
+                state.value.arming is TimerArmingState.Armed -> 10_000L
+                else -> 1_000L
+            }
             val age = permissionsCheckedAt?.let { trustedElapsedMs(it, protectionClock()) }
             if (age != null && age < interval) return
         }
@@ -171,6 +186,10 @@ internal class TimerViewModel(
             return
         }
         refreshClock()
+        // Wake the detectors on arrival so the safety-floor prerequisite is
+        // current. A floor that went stale since the last evaluation would
+        // otherwise disable Begin the moment the sheet opens.
+        requestEvaluation()
         refreshHealth()
         if (ticker?.isActive == true) return
         ticker = viewModelScope.launch {
@@ -198,17 +217,28 @@ internal class TimerViewModel(
             if (newer) { recoveryRefusedAt = null; null }
             else timerStartFailureText("Resume protection first.")
         }
+        val protection = recoveryProtection()
+        val recoveryNeedsAccessibility = protection != null && !permissions.accessibilityEnabled
+        if (recoveryNeedsAccessibility) onRecoveryEnforcementBroken()
         val prerequisite = if (checkingHealth) "Checking protection…"
+            else if (recoveryNeedsAccessibility)
+                timerStartFailureText("Turn Accessibility back on. Recovery blocking needs Flint Accessibility — Usage Access alone is not enough.")
             else timerPrerequisiteFailure(status, permissions, livePathA(), stamp)?.let(::timerStartFailureText) ?: recoveryRefusal
         val arming = when {
             attempt == null && state.value.startErrorIsPrerequisite && prerequisite == null -> TimerArmingState.Idle
             attempt == null -> (state.value.arming as? TimerArmingState.Degraded)?.takeUnless { it.committed }
                 ?: TimerArmingState.Idle
             editorUnavailable -> TimerArmingState.Degraded(attempt.ruleId, "Timer state is unavailable. Retry or check setup.", committed = true)
+            recoveryNeedsAccessibility -> TimerArmingState.Degraded(
+                attempt.ruleId,
+                "Accessibility is off. Recovery apps are not blocked until Flint Accessibility is enabled again.",
+                committed = true,
+            )
             else -> timerArmingState(attempt, protectionStatus.value, permissions, livePathA(), stamp)
         }
         val statusDiagnostic = "readiness=${status.readiness} pathA=${livePathA()} " +
             "accessibility=${permissions.accessibilityEnabled} usageAccess=${permissions.usageAccess} " +
+            "overlay=${permissions.overlayGranted} " +
             "pathB=${status.detectors.pathB} startReady=${prerequisite == null} " +
             "reason=${prerequisite ?: "none"} arming=${arming.javaClass.simpleName}"
         if (statusDiagnostic != lastDiagnostic) {
@@ -224,6 +254,16 @@ internal class TimerViewModel(
                 else if (exit.phase == TimerExitPhase.WAITING) exit.copy(waitRemainingMs = remaining)
                 else exit
             }
+            val lockedDraft = if (protection != null && current.sessions.isEmpty()) {
+                current.draft.copy(
+                    apps = protection.packageNames.map { pkg ->
+                        current.draft.apps.firstOrNull { it.packageName == pkg } ?: AppRef(pkg)
+                    }.toSet(),
+                    allowListMode = protection.allowListMode,
+                )
+            } else {
+                current.draft
+            }
             current.copy(
                 nowEpochMs = timestamp,
                 sessions = sessions,
@@ -237,12 +277,18 @@ internal class TimerViewModel(
                 } else {
                     current.message
                 },
+                draft = lockedDraft,
+                recoveryProtectionLocked = protection != null,
+                recoveryProtectedAppsLabel = protection?.let {
+                    val mode = if (it.allowListMode) "Allowed" else "Blocked"
+                    "$mode during recovery: ${it.packageNames.size} apps (locked)"
+                },
             )
         }
     }
 
     fun selectApps(picked: List<InstalledApp>) {
-        if (!state.value.canEdit) return
+        if (!state.value.canEditApps) return
         val visible = (state.value.appsState as? InstalledAppsUiState.Ready)
             ?.apps?.map { it.packageName }?.toSet() ?: return
         state.update { current ->
@@ -254,11 +300,12 @@ internal class TimerViewModel(
     }
 
     fun clearApps() {
-        if (state.value.canEdit) state.update { it.copy(draft = it.draft.copy(apps = emptySet())) }
+        if (state.value.canEditApps) state.update { it.copy(draft = it.draft.copy(apps = emptySet())) }
     }
 
     fun selectDuration(minutes: Int) {
         if (!state.value.canEdit || minutes !in timerDurationChoices) return
+        if (state.value.draft.pomodoro) return
         state.update { it.copy(draft = it.draft.copy(durationMinutes = minutes, presetId = null)) }
     }
 
@@ -266,7 +313,9 @@ internal class TimerViewModel(
         if (!state.value.canEdit) return
         val preset = timerPresets.firstOrNull { it.id == id } ?: return
         state.update {
-            it.copy(draft = it.draft.copy(durationMinutes = preset.minutes, presetId = preset.id))
+            // A preset is one plain Timer: choosing one leaves Pomodoro mode.
+            it.copy(draft = it.draft.copy(durationMinutes = preset.minutes, presetId = preset.id,
+                pomodoro = false, longRestMinutes = null, longRestEvery = null))
         }
     }
 
@@ -274,9 +323,93 @@ internal class TimerViewModel(
         if (state.value.canEdit) state.update { it.copy(draft = it.draft.copy(breakLevel = level)) }
     }
 
+    /** F01: switch between one plain Timer and a repeated focus/rest chain. */
+    fun selectPomodoro(enabled: Boolean) {
+        if (!state.value.canEdit) return
+        state.update {
+            it.copy(draft = it.draft.copy(pomodoro = enabled,
+                presetId = if (enabled) null else it.draft.presetId,
+                longRestMinutes = if (enabled) it.draft.longRestMinutes else null,
+                longRestEvery = if (enabled) it.draft.longRestEvery else null))
+        }
+    }
+
+    fun selectFocusMinutes(minutes: Int) {
+        if (!state.value.canEdit || !state.value.draft.pomodoro || minutes !in PomodoroPlan.focusChoices) return
+        state.update { it.copy(draft = it.draft.copy(focusMinutes = minutes)) }
+    }
+
+    fun selectRestMinutes(minutes: Int) {
+        if (!state.value.canEdit || !state.value.draft.pomodoro ||
+            minutes !in PomodoroPlan.MIN_REST_MINUTES..PomodoroPlan.MAX_REST_MINUTES) return
+        state.update { current ->
+            val long = current.draft.longRestMinutes?.coerceAtLeast(minutes)
+            current.copy(draft = current.draft.copy(restMinutes = minutes, longRestMinutes = long))
+        }
+    }
+
+    fun selectRounds(rounds: Int) {
+        if (!state.value.canEdit || !state.value.draft.pomodoro || rounds !in PomodoroPlan.roundChoices) return
+        state.update { current ->
+            val draft = current.draft
+            val longSet = draft.longRestMinutes != null
+            // An interval that no longer fits the round count is dropped; a long rest without a
+            // valid interval would leave an invalid plan that cannot be cleared once rounds ≤ 2.
+            val every = draft.longRestEvery?.takeIf { it in 2 until rounds } ?: 2.takeIf { longSet && rounds > 2 }
+            current.copy(draft = draft.copy(rounds = rounds, longRestEvery = every,
+                longRestMinutes = if (every == null) null else draft.longRestMinutes))
+        }
+    }
+
+    /** Optional long rest; both long-rest fields are set together or not at all (§2). */
+    fun selectLongRest(enabled: Boolean) {
+        if (!state.value.canEdit || !state.value.draft.pomodoro) return
+        state.update { current ->
+            val draft = current.draft
+            val every = 2.takeIf { draft.rounds > 2 }
+            val updated = if (enabled && every != null) draft.copy(
+                longRestMinutes = draft.restMinutes.coerceAtLeast(15).coerceIn(
+                    PomodoroPlan.MIN_LONG_REST_MINUTES, PomodoroPlan.MAX_LONG_REST_MINUTES),
+                longRestEvery = every,
+            ) else draft.copy(longRestMinutes = null, longRestEvery = null)
+            current.copy(draft = updated)
+        }
+    }
+
+    fun selectLongRestMinutes(minutes: Int) {
+        if (!state.value.canEdit || state.value.draft.longRestMinutes == null) return
+        val draft = state.value.draft
+        if (minutes !in PomodoroPlan.MIN_LONG_REST_MINUTES..PomodoroPlan.MAX_LONG_REST_MINUTES ||
+            minutes < draft.restMinutes) return
+        state.update { it.copy(draft = it.draft.copy(longRestMinutes = minutes)) }
+    }
+
+    fun selectLongRestEvery(every: Int) {
+        if (!state.value.canEdit || state.value.draft.longRestMinutes == null) return
+        if (every !in 2 until state.value.draft.rounds) return
+        state.update { it.copy(draft = it.draft.copy(longRestEvery = every)) }
+    }
+
+    /**
+     * Flip the selection's meaning without dropping it: the picked apps become the ones kept
+     * available. Same rule as the rule editor, and only while the draft is editable.
+     */
+    fun selectAllowListMode(allowListMode: Boolean) {
+        if (!state.value.canEditApps) return
+        state.update { it.copy(draft = it.draft.copy(allowListMode = allowListMode)) }
+    }
+
     fun start() {
         if (!clockReady || !state.value.canStart) return
-        val draft = state.value.draft.copy(apps = state.value.draft.apps.toSet())
+        val locked = recoveryProtection()
+        val draft = if (locked != null) {
+            state.value.draft.copy(
+                apps = locked.packageNames.map { AppRef(it) }.toSet(),
+                allowListMode = locked.allowListMode,
+            )
+        } else {
+            state.value.draft.copy(apps = state.value.draft.apps.toSet())
+        }
         state.update { it.copy(busy = true, error = null, startErrorIsPrerequisite = false, message = null) }
         viewModelScope.launch {
             try {
@@ -505,13 +638,22 @@ internal class TimerViewModel(
                     loadPermissions = {
                         TimerPermissions(AccessibilityPermission.isEnabled(appContext,
                             "com.flint.peakfocus.blocking.accessibility.FlintAccessibilityService"),
-                            UsageAccess.isGranted(appContext))
+                            UsageAccess.isGranted(appContext),
+                            OverlayPermission.isGranted(appContext))
                     },
                     livePathA = { EnforcementSignals.detectors.pathAConnected },
                     requestEvaluation = { EnforcementSignals.detectors.requestEvaluation() },
                     diagnostic = { message ->
                         if (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
                             Log.d("FlintTimer", message)
+                    },
+                    recoveryProtection = {
+                        val today = Instant.ofEpochMilli(System.currentTimeMillis())
+                            .atZone(ZoneId.systemDefault()).toLocalDate()
+                        FocusHistoryBridge.activeRecoveryProtection(appContext, today)
+                    },
+                    onRecoveryEnforcementBroken = {
+                        FocusHistoryBridge.markRecoveryEnforcementBroken(appContext)
                     },
                 ) as T
             }

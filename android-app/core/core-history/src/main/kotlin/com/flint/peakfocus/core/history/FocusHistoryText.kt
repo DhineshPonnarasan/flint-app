@@ -4,7 +4,7 @@ import android.content.res.Resources
 import java.time.format.DateTimeFormatter
 
 object FocusHistoryText {
-    const val DEFINITION = "Timer focus sessions are counted; schedules and limits aren't counted."
+    const val DEFINITION = "Timer focus sessions are counted; schedules and limits aren't counted. Calendar days use this device's current time zone."
     fun duration(milliseconds: Long): String {
         val minutes = milliseconds.coerceAtLeast(0) / 60_000
         return when {
@@ -23,6 +23,10 @@ object FocusHistoryText {
             else summary.days.lastOrNull()?.focusedMs?.let(::duration) ?: "No data"
     }
     fun breaks(count: Int) = "$count ${if (count == 1) "break" else "breaks"}"
+    /** F01: "Pomodoro · 2 of 4 rounds", only when the planned count is known. */
+    fun rounds(session: FocusSession): String? = session.pomodoroRounds?.let { planned ->
+        "Pomodoro · ${session.pomodoroRoundsCompleted.coerceIn(0, planned)} of $planned rounds"
+    }
     fun opensStopped(count: Int) = "$count ${if (count == 1) "open" else "opens"} stopped"
     fun weekLabel(days: List<FocusDay>): String {
         val first = days.firstOrNull { it.focusedMs != null } ?: return "Last 7 days"

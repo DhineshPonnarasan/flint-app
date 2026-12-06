@@ -2,9 +2,14 @@ package com.flint.peakfocus.core.history
 
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Clock
+import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,16 +34,41 @@ class FocusHistoryStore(
     val snapshots: StateFlow<HistorySnapshot> = state.asStateFlow()
     private var lastCompaction: Long? = null
     private var degraded = false
+    /**
+     * `streak_recovered` may only enter through [StreakRecoveryCommitter], which arms this
+     * one-shot gate *inside* the store lock. Naked [append]/[update] forgeries are rejected,
+     * including a concurrent append racing a committer between authorization and its update.
+     */
+    private val recoveryCommitAuthorized = AtomicBoolean(false)
 
     suspend fun load(): HistorySnapshot = operation {
         val snapshot = readLocked()
         compactIfNeeded(snapshot)
     }.let { state.value }
 
+    /** Authoritative wall clock for recovery eligibility — never trust a UI-supplied timestamp. */
+    fun millis(): Long = clock.millis()
+
     suspend fun append(event: HistoryEvent): Boolean = update { listOf(event) }
 
     /** Reconcile against disk while holding the same lock used by every append/clear. */
-    suspend fun update(events: (HistorySnapshot) -> List<HistoryEvent>): Boolean = operation {
+    suspend fun update(events: (HistorySnapshot) -> List<HistoryEvent>): Boolean =
+        updateImpl(events, recoveryAuthorized = false)
+
+    /**
+     * Committer-only entry point: arming and validation happen in one lock, so no other
+     * caller can observe an armed gate and smuggle a recovery event into the log first.
+     */
+    internal suspend fun updateWithRecoveryAuthorization(
+        events: (HistorySnapshot) -> List<HistoryEvent>,
+    ): Boolean = updateImpl(events, recoveryAuthorized = true)
+
+    private suspend fun updateImpl(
+        events: (HistorySnapshot) -> List<HistoryEvent>,
+        recoveryAuthorized: Boolean,
+    ): Boolean = operation {
+        if (recoveryAuthorized) recoveryCommitAuthorized.set(true)
+        try {
         var snapshot = readLocked()
         val existing = snapshot.events.mapTo(mutableSetOf()) { it.id }
         val additions = events(snapshot).filter { existing.add(it.id) }
@@ -63,6 +93,23 @@ class FocusHistoryStore(
                 require(plan == null || (plan.plannedEnd != null && event.at >= plan.plannedEnd)) {
                     "Completion cannot precede its effective logical deadline"
                 }
+            }
+            if (event.knownType == HistoryEventType.STREAK_RECOVERED ||
+                event.type == StreakRecoveryPolicy.WIRE_TYPE
+            ) {
+                require(recoveryCommitAuthorized.get()) {
+                    "streak_recovered requires StreakRecoveryCommitter"
+                }
+                require(StreakRecoveryPolicy.isWellFormedRecovery(event)) {
+                    "streak_recovered requires policy metadata"
+                }
+                val missed = Instant.ofEpochMilli(event.breakEnd!!).atZone(zone()).toLocalDate()
+                val duplicate = accepted.any {
+                    StreakRecoveryPolicy.isWellFormedRecovery(it) &&
+                        it.breakEnd != null &&
+                        Instant.ofEpochMilli(it.breakEnd).atZone(zone()).toLocalDate() == missed
+                }
+                require(!duplicate) { "Missed day already recovered" }
             }
             if (event.knownType?.terminal == true) {
                 val prior = terminals[event.session].orEmpty()
@@ -91,6 +138,9 @@ class FocusHistoryStore(
         }
         snapshot = readLocked()
         compactIfNeeded(snapshot)
+        } finally {
+            recoveryCommitAuthorized.set(false)
+        }
     }
 
     /** The caller supplies owner-active identities, independently of history's planned endpoints. */
@@ -360,7 +410,15 @@ class FocusHistoryStore(
         val temporary = File(file.parentFile, file.name + ".tmp")
         try {
             FileOutputStream(temporary).use { write(it); it.flush(); it.fd.sync() }
-            check(temporary.renameTo(file)) { "History replace failed" }
+            // REPLACE_EXISTING is required on Windows JVM hosts: File.renameTo fails when the
+            // destination already exists. On Android/Linux, ATOMIC_MOVE still replaces in place.
+            val from = temporary.toPath()
+            val to = file.toPath()
+            try {
+                Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(from, to, StandardCopyOption.REPLACE_EXISTING)
+            }
         }
         finally { temporary.delete() }
     }

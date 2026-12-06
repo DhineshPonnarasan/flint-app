@@ -22,6 +22,13 @@ data class FocusSession(
     val terminalRecorded: Boolean = false,
     /** intervals retain possible coverage; focusedMs also discounts these placement budgets. */
     val uncertainGaps: List<UncertainFocusGap> = emptyList(),
+    /** F01: planned rounds of a Pomodoro parent's `started` event, else null. */
+    val pomodoroRounds: Int? = null,
+    /**
+     * F01 rounds proven by this history: every round for a committed completion, otherwise the
+     * highest planned rest `k` actually observed. A deadline alone proves no round.
+     */
+    val pomodoroRoundsCompleted: Int = 0,
 ) {
     val focusedMs: Long get() = FocusHistoryBounds.lowerBound(listOf(this))
 }
@@ -33,6 +40,8 @@ data class FocusDay(
     val endedEarly: Int = 0,
     val inProgress: Boolean = false,
     val unconfirmed: Int = 0,
+    /** True when a `streak_recovered` bridge covers this local day (not a fake completed session). */
+    val recovered: Boolean = false,
 )
 data class FocusSummary(
     val availability: HistoryAvailability,
@@ -41,9 +50,38 @@ data class FocusSummary(
     val streak: Int,
     /** Owner outbox retention lost events; existing intervals/counts are never backfilled. */
     val lifecycleEventsMissing: Boolean = false,
+    /**
+     * Longest consecutive completed-focus-day run in the rolling 30-local-day streak window
+     * that is also within retained history. Derived only — never a separate persisted counter.
+     * Label UI as "Best recorded streak" because this is not an all-time claim.
+     */
+    val bestRecordedStreak: Int = 0,
 )
 
 object FocusHistoryAggregator {
+    /**
+     * Derived streak calculation window: today plus the preceding 29 local days.
+     * This is neither raw-event retention nor the Insights day strip; it only bounds
+     * the day keys used for current/best streak and recovery continuity.
+     */
+    const val STREAK_HISTORY_WINDOW_DAYS = 30
+
+    fun streakWindowStart(today: LocalDate): LocalDate =
+        today.minusDays(STREAK_HISTORY_WINDOW_DAYS - 1L)
+
+    /** Retained history may be older; streak credit never reaches behind this rolling start. */
+    fun effectiveStreakHistoryStart(historyStart: LocalDate, today: LocalDate): LocalDate =
+        maxOf(historyStart, streakWindowStart(today))
+
+    private fun streakDaysInWindow(
+        completedDays: Set<LocalDate>,
+        today: LocalDate,
+        historyStart: LocalDate,
+    ): Set<LocalDate> {
+        val start = effectiveStreakHistoryStart(historyStart, today)
+        return completedDays.filterTo(mutableSetOf()) { it in start..today }
+    }
+
     fun summarize(
         snapshot: HistorySnapshot,
         now: Long,
@@ -61,7 +99,9 @@ object FocusHistoryAggregator {
             sessions.isEmpty() -> HistoryAvailability.EMPTY
             else -> HistoryAvailability.VALUE
         }
+        val today = date(now, zone)
         val startDate = date(snapshot.historyStart, zone)
+        val streakStart = effectiveStreakHistoryStart(startDate, today)
         val union = union(sessions.flatMap { it.intervals })
         val totals = mutableMapOf<LocalDate, Long>()
         val windowStart = from.atStartOfDay(zone).toInstant().toEpochMilli()
@@ -81,6 +121,10 @@ object FocusHistoryAggregator {
             .groupingBy { date(it.end, zone) }.eachCount()
         val unconfirmed = sessions.filter { it.outcome == SessionOutcome.UNCONFIRMED }
             .groupingBy { date(it.end, zone) }.eachCount()
+        // Recovered days bridge continuity without fabricating completed sessions (policy v1).
+        // Continuity uses the rolling streak window, not the full retained-history start.
+        val recovered = StreakRecoveryPolicy.recoveredDays(snapshot.events, zone, streakStart)
+            .filterTo(mutableSetOf()) { it in streakStart..today }
         val days = generateSequence(from) { it.plusDays(1) }.takeWhile { it <= through }.map { day ->
             if (day < startDate) FocusDay(day, null) else FocusDay(
                 day, if (sessions.any { it.uncertainGaps.isNotEmpty() }) FocusHistoryBounds.lowerBound(sessions,
@@ -89,15 +133,55 @@ object FocusHistoryAggregator {
                 completed[day] ?: 0, ended[day] ?: 0,
                 sessions.any { s -> s.outcome == SessionOutcome.RUNNING && date(s.start, zone) <= day && date(now, zone) >= day },
                 unconfirmed[day] ?: 0,
+                recovered = day in recovered,
             )
         }.toList()
+        val completedInWindow = completed.keys.filterTo(mutableSetOf()) { it in streakStart..today }
+        val streakDays = StreakRecoveryPolicy.streakDays(completedInWindow, recovered)
+        val streak = currentStreak(streakDays, today, streakStart)
+        val best = maxOf(streak, bestRecordedStreak(streakDays, today, streakStart))
+        return FocusSummary(availability, sessions, days, streak, bestRecordedStreak = best)
+    }
+
+    /**
+     * Current streak: consecutive completed local days ending today, or yesterday when today
+     * has no completion. Zero when neither today nor yesterday is completed. Days before
+     * [historyStart] or before the rolling 30-local-day window break the run; future-dated
+     * days never credit. Multiple completions on one day count once.
+     *
+     * Local days are always derived in the *current* [zone] passed to [summarize]
+     * (`Instant.atZone(zone)` of each completion end). Stored event `tz` is provenance only;
+     * changing the device time zone rebuckets history without rewriting event timestamps.
+     */
+    fun currentStreak(completedDays: Set<LocalDate>, today: LocalDate, historyStart: LocalDate): Int {
+        val eligible = streakDaysInWindow(completedDays, today, historyStart)
+        var cursor = if (today in eligible) today else today.minusDays(1)
         var streak = 0
-        var streakDay = date(now, zone)
-        if (completed[streakDay] == null) streakDay = streakDay.minusDays(1)
-        while (streakDay >= startDate && (completed[streakDay] ?: 0) > 0) {
-            streak++; streakDay = streakDay.minusDays(1)
+        while (cursor in eligible) {
+            streak++
+            cursor = cursor.minusDays(1)
         }
-        return FocusSummary(availability, sessions, days, streak)
+        return streak
+    }
+
+    /**
+     * Longest consecutive completed-day run in the retained history that also falls inside
+     * the rolling 30-local-day window ending today. Future-dated days are ignored.
+     */
+    fun bestRecordedStreak(completedDays: Set<LocalDate>, today: LocalDate, historyStart: LocalDate): Int {
+        val sorted = streakDaysInWindow(completedDays, today, historyStart).sorted()
+        if (sorted.isEmpty()) return 0
+        var best = 1
+        var run = 1
+        for (index in 1 until sorted.size) {
+            if (sorted[index] == sorted[index - 1].plusDays(1)) {
+                run++
+                best = maxOf(best, run)
+            } else {
+                run = 1
+            }
+        }
+        return best
     }
 
     fun sessions(events: List<HistoryEvent>, now: Long, activeSessionIds: Set<String>): List<FocusSession> {
@@ -292,10 +376,21 @@ object FocusHistoryAggregator {
             for (pass in relatedPasses.filter { it.uncertainTime }) {
                 uncertainGaps += uncertainGap(maximum = 3_600_000)
             }
+            // A planned rest is part of the commitment, not an ordinary break the user asked
+            // for: it never counts against the break tally (§6).
+            val ordinaryBreaks = breaks.count { it.kind != PLANNED_BREAK_KIND }
+            val plannedRounds = start.rounds?.takeIf { it > 0 }
+            val completedRounds = when {
+                plannedRounds == null -> 0
+                validTerminal && terminal?.knownType == HistoryEventType.COMPLETED -> plannedRounds
+                else -> breaks.filter { it.kind == PLANNED_BREAK_KIND && it.id !in rejectedTimeIds }
+                    .mapNotNull { it.grant?.substringAfterLast(".rest")?.toIntOrNull() }
+                    .maxOrNull()?.coerceIn(0, plannedRounds) ?: 0
+            }
             FocusSession(id, start.name ?: "Focus", start.at, end, plannedEnd, outcome, inferred,
-                intervals, breaks.size.takeIf { it > 0 },
+                intervals, ordinaryBreaks.takeIf { it > 0 },
                 ordered.count { it.knownType == HistoryEventType.OPEN_INTERCEPTED }.takeIf { it > 0 }, terminal != null,
-                uncertainGaps)
+                uncertainGaps, plannedRounds, completedRounds)
         }
     }
 
