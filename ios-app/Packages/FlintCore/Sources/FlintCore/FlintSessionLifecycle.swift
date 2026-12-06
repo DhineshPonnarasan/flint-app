@@ -80,6 +80,12 @@ public enum FlintSessionLifecycleEvent: Equatable, Sendable {
     }
 }
 
+/// Which boundary of a planned rest was observed.
+public enum FlintPlannedRestKind: String, Equatable, Sendable {
+    case started = "break_started"
+    case ended = "break_ended"
+}
+
 /// Receives lifecycle events inside enforcement paths, including the monitor extension.
 /// Sinks must never throw or wait for host maintenance. History performs only its small,
 /// bounded durable ingress write here; parsing and maintenance run separately in the host.

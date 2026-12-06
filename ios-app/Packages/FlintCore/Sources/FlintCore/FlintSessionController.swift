@@ -40,6 +40,8 @@ public enum FlintSessionError: Error, LocalizedError, Equatable {
     case needsConfirmation
     case conflictingStartRequest
     case staleStartRevision
+    /// Active streak-recovery freeze refused this start (selection / auth / enforcement latch).
+    case recoveryProtectionInactive
     /// A successful request's terminal result; it must never create another occurrence.
     case startAlreadyEnded(sessionID: String, outcome: FlintAcceptedStartResult.Outcome)
 
@@ -82,6 +84,8 @@ public enum FlintSessionError: Error, LocalizedError, Equatable {
             return "This start request was already used with different settings. Make a new request."
         case .staleStartRevision:
             return "Protection changed while you were confirming. Review it and try again."
+        case .recoveryProtectionInactive:
+            return "Streak recovery apps are locked. Matching Screen Time selection and live authorization are required; a broken challenge cannot earn credit today."
         case .startAlreadyEnded:
             return "This request's focus session already ended. It wasn't started again."
         }
@@ -586,6 +590,37 @@ public final class FlintSessionController {
         }
     }
 
+    /// Shared Start Focus / Shortcuts / Focus Filter gate for an active recovery freeze.
+    static func enforceRecoverySelectionGate(
+        selectionFingerprint: String,
+        authorizationApproved: Bool,
+        guardStore: RecoveryChallengeGuardStore = RecoveryChallengeGuardStore(),
+        calendar: Calendar = .current
+    ) throws {
+        guard let freeze = guardStore.current(),
+              calendar.isDateInToday(freeze.recoveryDay) else { return }
+        // Continuity gate: a freeze bound by a previous process generation cannot prove
+        // uninterrupted enforcement. Latch it durably and refuse before any start is allowed.
+        if !guardStore.isEnforcementIntact() {
+            guardStore.markEnforcementBroken()
+            throw FlintSessionError.recoveryProtectionInactive
+        }
+        if !authorizationApproved {
+            guardStore.markEnforcementBroken()
+        }
+        switch StreakRecoveryProtection.SelectionGate.evaluate(
+            freeze: guardStore.current() ?? freeze,
+            selectionFingerprint: selectionFingerprint,
+            authorizationApproved: authorizationApproved,
+            requireFreeze: true
+        ) {
+        case .allow:
+            return
+        case .refuse:
+            throw FlintSessionError.recoveryProtectionInactive
+        }
+    }
+
     /// True for `flint.session` and every `flint.session.<token>` registration.
     public static func isSessionActivity(_ name: String) -> Bool {
         name == monitorName || name.hasPrefix(monitorName + ".")
@@ -845,6 +880,11 @@ public final class FlintSessionController {
 
         guard let store = env.store() else { throw FlintSessionError.appGroupUnavailable }
         guard env.isAuthorized() else { throw FlintSessionError.notAuthorized }
+        // Central recovery gate: Shortcuts / Focus Filter / UI all pass through here.
+        try Self.enforceRecoverySelectionGate(
+            selectionFingerprint: env.shield.fingerprint(of: selection),
+            authorizationApproved: env.isAuthorized()
+        )
         // A Pomodoro chain commits its whole frozen plan (design §1/§2): the parent's duration,
         // its fingerprint and its rest carriers all derive from it, never from the caller.
         let committedDuration = pomodoro?.totalDuration ?? duration
