@@ -34,7 +34,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -43,13 +42,9 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.sp
-import com.flint.peakfocus.R
 import com.flint.peakfocus.blocking.overlay.BlockActivity
 import com.flint.peakfocus.blocking.overlay.TargetFloorIdentities
 import com.flint.peakfocus.core.common.RuntimeSafetySurfaces
@@ -123,7 +118,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -469,15 +463,18 @@ private enum class Stage { Welcome, Consent, Tabs }
 
 private const val KEY_WELCOMED = "welcomed"
 
-/** Welcome: frozen photographic still with additive cloud/river atmosphere. */
+/** Welcome: code-drawn Golden Hour landscape (frozen frame under reduced motion) with native chrome. */
 @Composable
 private fun WelcomeScreen(onBegin: () -> Unit) {
-    val largeText = LocalConfiguration.current.fontScale >= 1.3f
+    val configuration = LocalConfiguration.current
+    // The proportional chrome needs a tall portrait canvas; large text and
+    // short screens (landscape, small foldables) get the scrolling column.
+    val accessibleLayout = configuration.fontScale >= 1.3f || configuration.screenHeightDp < 600
     Box(Modifier.fillMaxSize()) {
-        // Complete cinematic background; the processed video is already
-        // boundary-crossfaded, so repeat mode is visually continuous.
-        WelcomeVideoBackground()
-        if (largeText) {
+        // Cinematic background drawn in code on a 12s periodic clock, so the
+        // loop is seamless at any size with no media asset.
+        WelcomeCodeBackground()
+        if (accessibleLayout) {
             Column(
                 Modifier
                     .fillMaxSize()
