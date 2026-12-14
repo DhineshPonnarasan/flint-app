@@ -113,3 +113,141 @@ workflows:
     artifacts:
       - ios-app/build/ios-ui/**/FlintUI.xcresult
       - ios-app/build/ios-ui/**/*.log
+
+  ios-visual-checks:
+    name: iOS visual checks (Reduce Motion, lifecycle probe, screen sizes)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: "27.0"
+    scripts:
+      - name: Install XcodeGen if missing
+        script: |
+          command -v xcodegen || brew install xcodegen
+          make ios-gen
+          xcrun simctl list devices available > simctl_devices.txt 2>&1 || true
+          xcrun simctl ui --help > simctl_ui_help.txt 2>&1 || true
+          cat simctl_ui_help.txt
+      - name: Build for simulator
+        script: make ios-build
+      - name: Capture iPhone 17 (normal motion, waits for rendered frame)
+        script: |
+          set -e
+          mkdir -p captures
+          find_udid() {
+            xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          want=sys.argv[1]
+          for rt,devs in d['devices'].items():
+              if 'iOS-27-0' not in rt: continue
+              for dev in devs:
+                  if dev.get('name') == want and dev.get('isAvailable'):
+                      print(dev['udid']); sys.exit(0)
+          " "$1"
+          }
+          launch_app() {
+            local UDID="$1"
+            xcrun simctl boot "$UDID" || true
+            xcrun simctl bootstatus "$UDID" -b
+            local APP=$(find ios-app/DerivedData -name Flint.app -path '*Debug-iphonesimulator*' | head -1)
+            if [ -z "$APP" ] || [ ! -d "$APP" ]; then echo "ERROR: Flint.app not found" >&2; exit 1; fi
+            local BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+            xcrun simctl install "$UDID" "$APP"
+            xcrun simctl terminate "$UDID" "$BID" || true
+            xcrun simctl launch "$UDID" "$BID"
+            echo "$BID"
+          }
+          capture_when_rendered() {
+            # Poll until the welcome screen has actually rendered (not blank/launch frame).
+            local UDID="$1" OUT="$2" i
+            for i in $(seq 1 15); do
+              xcrun simctl io "$UDID" screenshot "$OUT"
+              if python3 -c "
+          import sys
+          from PIL import Image
+          im=Image.open(sys.argv[1]).convert('L')
+          px=list(im.getdata())
+          sys.exit(0 if sum(px)/len(px) < 248 else 1)
+          " "$OUT" 2>/dev/null; then return 0; fi
+              sleep 2
+            done
+            echo "ERROR: welcome screen never rendered on $UDID" >&2
+            return 1
+          }
+          UDID17=$(find_udid "iPhone 17")
+          if [ -z "$UDID17" ]; then echo "ERROR: iPhone 17 / iOS 27.0 not found" >&2; exit 1; fi
+          BID=$(launch_app "$UDID17")
+          capture_when_rendered "$UDID17" captures/iphone17_t0.png
+          sleep 12
+          xcrun simctl io "$UDID17" screenshot captures/iphone17_t12.png
+          echo "$UDID17" > captures/iphone17.udid
+          echo "$BID" > captures/bundle_id.txt
+      - name: Reduce Motion probe and capture (capability-gated)
+        script: |
+          set +e
+          UDID17=$(cat captures/iphone17.udid)
+          BID=$(cat captures/bundle_id.txt)
+          if xcrun simctl ui "$UDID17" reduce-motion enable; then
+            echo "REDUCE_MOTION_TOGGLE=simctl-ui"
+            xcrun simctl terminate "$UDID17" "$BID" || true
+            xcrun simctl launch "$UDID17" "$BID"
+            sleep 3
+            xcrun simctl io "$UDID17" screenshot captures/reduced_1.png
+            sleep 3
+            xcrun simctl io "$UDID17" screenshot captures/reduced_2.png
+            md5 -q captures/reduced_1.png captures/reduced_2.png
+            xcrun simctl ui "$UDID17" reduce-motion disable || true
+            xcrun simctl terminate "$UDID17" "$BID" || true
+            xcrun simctl launch "$UDID17" "$BID"
+            sleep 3
+            xcrun simctl io "$UDID17" screenshot captures/reduced_restored.png
+          else
+            echo "REDUCE_MOTION_TOGGLE=UNSUPPORTED_ON_IMAGE"
+            echo "PENDING_MANUAL: Reduce Motion must be verified interactively (App Preview or local Xcode)."
+          fi
+      - name: Lifecycle probe (relaunch smoke; true backgrounding pending)
+        script: |
+          set +e
+          UDID17=$(cat captures/iphone17.udid)
+          BID=$(cat captures/bundle_id.txt)
+          # NOTE: simctl terminate+launch is a relaunch smoke check only; it is
+          # NOT equivalent to Home-button backgrounding. True background ->
+          # foreground verification needs an XCTest home-press sequence or an
+          # interactive App Preview session (see runbook).
+          echo "PENDING_MANUAL: Home-button background/foreground cycle"
+          xcrun simctl terminate "$UDID17" "$BID" || true
+          xcrun simctl launch "$UDID17" "$BID"
+          sleep 3
+          xcrun simctl io "$UDID17" screenshot captures/relaunch_smoke.png
+          ls -lh captures
+      - name: Capture iPhone 17 Pro Max layout
+        script: |
+          set -e
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          for rt,devs in d['devices'].items():
+              if 'iOS-27-0' not in rt: continue
+              for dev in devs:
+                  if dev.get('name') == 'iPhone 17 Pro Max' and dev.get('isAvailable'):
+                      print(dev['udid']); sys.exit(0)
+          ")
+          if [ -z "$UDID" ]; then
+            echo "PENDING: iPhone 17 Pro Max / iOS 27.0 not present on this image; skipping size check" >&2
+            exit 0
+          fi
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          APP=$(find ios-app/DerivedData -name Flint.app -path '*Debug-iphonesimulator*' | head -1)
+          BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" "$BID"
+          sleep 5
+          xcrun simctl io "$UDID" screenshot captures/iphone17promax_t0.png
+          test -s captures/iphone17promax_t0.png
+    artifacts:
+      - simctl_devices.txt
+      - simctl_ui_help.txt
+      - captures/*.png
+      - ios-app/DerivedData/Build/Logs/Build/*.xcactivitylog
