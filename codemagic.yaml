@@ -94,7 +94,21 @@ workflows:
       - name: Run UI fixtures on a fresh disposable simulator
         script: |
           export FLINT_UI_DISPOSABLE=1
-          export IOS_SIM="iPhone 17"
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          for rt,devs in d['devices'].items():
+              if 'iOS-27-0' not in rt: continue
+              for dev in devs:
+                  if dev.get('name') == 'iPhone 17' and dev.get('isAvailable'):
+                      print(dev['udid']); sys.exit(0)
+          ")
+          if [ -z "$UDID" ]; then
+            echo "ERROR: iPhone 17 simulator on iOS 27.0 runtime not found" >&2
+            xcrun simctl list devices available >&2 || true
+            exit 1
+          fi
+          export IOS_SIM="$UDID"
           make ios-ui
     artifacts:
       - ios-app/build/ios-ui/**/FlintUI.xcresult
