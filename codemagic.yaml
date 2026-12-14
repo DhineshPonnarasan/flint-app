@@ -159,17 +159,17 @@ workflows:
             echo "$BID"
           }
           capture_when_rendered() {
-            # Poll until the welcome screen has actually rendered (not blank/launch frame).
-            local UDID="$1" OUT="$2" i
+            # Poll until the welcome screen has actually rendered (not blank/launch
+            # frame). Dependency-free: a rendered scene screenshot is large
+            # (>300KB PNG) and changes between polls (animation); a blank launch
+            # frame is small and static. (Pillow is not assumed on the VM image.)
+            local UDID="$1" OUT="$2" i prev_md5=""
             for i in $(seq 1 15); do
               xcrun simctl io "$UDID" screenshot "$OUT"
-              if python3 -c "
-          import sys
-          from PIL import Image
-          im=Image.open(sys.argv[1]).convert('L')
-          px=list(im.getdata())
-          sys.exit(0 if sum(px)/len(px) < 248 else 1)
-          " "$OUT" 2>/dev/null; then return 0; fi
+              local sz=$(stat -f%z "$OUT" 2>/dev/null || echo 0)
+              local md=$(md5 -q "$OUT" 2>/dev/null || echo "")
+              if [ "$sz" -gt 307200 ] && [ -n "$prev_md5" ] && [ "$md" != "$prev_md5" ]; then return 0; fi
+              prev_md5="$md"
               sleep 2
             done
             echo "ERROR: welcome screen never rendered on $UDID" >&2
