@@ -1,0 +1,101 @@
+# Codemagic workflow: Android-parity iOS verification (prepared, not yet run).
+# Requires: private repo access via HTTPS/SSH deploy key (see runbook),
+# and this file plus the iOS changes committed to the branch being built.
+workflows:
+  ios-verify:
+    name: iOS Golden Hour verification
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: "27.0"
+      vars:
+        IOS_SIM_NAME: "iPhone 17"
+        IOS_RUNTIME: "27.0"
+    scripts:
+      - name: Toolchain diagnostics
+        script: |
+          xcodebuild -version
+          xcrun simctl list devices available > simctl_devices.txt 2>&1 || true
+          command -v xcodegen || brew install xcodegen
+          xcodegen --version
+      - name: Generate Xcode project
+        script: make ios-gen
+      - name: Verify iOS (legal check + bundle build + unit tests)
+        script: make verify-ios
+      - name: Build for simulator (published .app enables App Preview Quick Launch)
+        script: make ios-build
+      - name: Capture welcome screen via simulator (headless)
+        script: |
+          set -e
+          mkdir -p captures
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          for rt,devs in d['devices'].items():
+              if 'iOS-27-0' not in rt: continue
+              for dev in devs:
+                  if dev.get('name') == 'iPhone 17' and dev.get('isAvailable'):
+                      print(dev['udid']); sys.exit(0)
+          ")
+          echo "UDID=$UDID"
+          if [ -z "$UDID" ]; then
+            echo "ERROR: iPhone 17 simulator on iOS 27.0 runtime not found" >&2
+            xcrun simctl list devices available >&2 || true
+            exit 1
+          fi
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          APP=$(find ios-app/DerivedData -name Flint.app -path '*Debug-iphonesimulator*' | head -1)
+          echo "APP=$APP"
+          if [ -z "$APP" ] || [ ! -d "$APP" ]; then
+            echo "ERROR: Flint.app not found under ios-app/DerivedData (did ios-build succeed?)" >&2
+            find ios-app/DerivedData -name Flint.app >&2 || true
+            exit 1
+          fi
+          BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          if [ -z "$BID" ]; then
+            echo "ERROR: CFBundleIdentifier missing in $APP/Info.plist" >&2
+            exit 1
+          fi
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" "$BID"
+          sleep 3
+          for i in $(seq 0 11); do
+            xcrun simctl io "$UDID" screenshot "captures/cycle_$i.png"
+            sleep 1
+          done
+          xcrun simctl io "$UDID" recordVideo captures/welcome_30s.mp4 &
+          REC_PID=$!
+          sleep 30
+          kill -INT $REC_PID || true
+          wait $REC_PID || true
+          sleep 2
+          test -s captures/welcome_30s.mp4
+          test -s captures/cycle_0.png
+          ls -lh captures
+    artifacts:
+      - simctl_devices.txt
+      - captures/*.png
+      - captures/*.mp4
+      - ios-app/DerivedData/Build/Logs/Build/*.xcactivitylog
+      - ios-app/DerivedData/Logs/Test/*.xcresult
+      - ios-app/DerivedData/Build/Products/Debug-iphonesimulator/Flint.app
+  ios-ui-tests:
+    name: iOS onboarding UI fixtures (manual, disposable sim)
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: "27.0"
+    scripts:
+      - name: Install XcodeGen if missing
+        script: |
+          command -v xcodegen || brew install xcodegen
+          make ios-gen
+      - name: Run UI fixtures on a fresh disposable simulator
+        script: |
+          export FLINT_UI_DISPOSABLE=1
+          export IOS_SIM="iPhone 17"
+          make ios-ui
+    artifacts:
+      - ios-app/build/ios-ui/**/FlintUI.xcresult
+      - ios-app/build/ios-ui/**/*.log

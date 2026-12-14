@@ -25,42 +25,33 @@ struct OnboardingView: View {
     }
 }
 
-/// Welcome: frozen photographic still with additive cloud/river atmosphere.
+/// Welcome: code-drawn Golden Hour landscape (a frozen frame under Reduce
+/// Motion) with native chrome. No media assets.
 private struct WelcomeView: View {
     let onBegin: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geometry in
             let large = typeSize.isAccessibilitySize
             ZStack {
-                if reduceMotion {
-                    Image("WelcomeGoldenHour")
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .clipped()
-                        .accessibilityHidden(true)
-                } else {
-                    WelcomeVideoBackground()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .clipped()
-                        .accessibilityHidden(true)
-                }
+                WelcomeCodeBackground()
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .clipped()
+                    .accessibilityHidden(true)
 
                 if large {
                     accessibleChrome(onBegin: onBegin)
                 } else {
-                    nativeVideoChrome(onBegin: onBegin)
+                    nativeChrome(onBegin: onBegin)
                 }
             }
         }
         .ignoresSafeArea()
     }
 
-    /// Real, interactive UI over the video; no duplicate chrome in the asset.
-    private func nativeVideoChrome(onBegin: @escaping () -> Void) -> some View {
+    /// Real, interactive UI over the code-drawn scene.
+    private func nativeChrome(onBegin: @escaping () -> Void) -> some View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
                 VStack(spacing: 14) {
