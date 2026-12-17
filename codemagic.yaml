@@ -206,19 +206,19 @@ workflows:
             echo "REDUCE_MOTION_TOGGLE=UNSUPPORTED_ON_IMAGE"
             echo "PENDING_MANUAL: Reduce Motion must be verified interactively (App Preview or local Xcode)."
           fi
-      - name: Lifecycle probe (relaunch smoke; true backgrounding pending)
+      - name: Lifecycle XCTest (Home-button background/foreground)
         script: |
-          set +e
+          set -e
           UDID17=$(cat captures/iphone17.udid)
-          BID=$(cat captures/bundle_id.txt)
-          # NOTE: simctl terminate+launch is a relaunch smoke check only; it is
-          # NOT equivalent to Home-button backgrounding. True background ->
-          # foreground verification needs an XCTest home-press sequence or an
-          # interactive App Preview session (see runbook).
-          echo "PENDING_MANUAL: Home-button background/foreground cycle"
-          xcrun simctl terminate "$UDID17" "$BID" || true
-          xcrun simctl launch "$UDID17" "$BID"
-          sleep 3
+          # Genuine lifecycle check: FlintVisualLifecycleTests presses Home,
+          # waits in background, reactivates the app, and asserts the welcome
+          # screen returns with animation advanced (not a stale frame).
+          xcodebuild test -project ios-app/Flint.xcodeproj -scheme FlintUI \
+            -derivedDataPath ios-app/DerivedData \
+            -destination "platform=iOS Simulator,id=$UDID17" \
+            -only-testing:FlintUITests/FlintVisualLifecycleTests \
+            -resultBundlePath captures/lifecycle.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
           xcrun simctl io "$UDID17" screenshot captures/relaunch_smoke.png
           ls -lh captures
       - name: Capture iPhone 17 Pro Max layout
@@ -259,4 +259,5 @@ workflows:
       - simctl_devices.txt
       - simctl_ui_help.txt
       - captures/*.png
+      - captures/lifecycle.xcresult
       - ios-app/DerivedData/Build/Logs/Build/*.xcactivitylog
