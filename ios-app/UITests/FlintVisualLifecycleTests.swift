@@ -4,16 +4,24 @@ import XCTest
 /// Golden Hour welcome screen. Animation must resume after returning to the
 /// foreground without crashing, freezing on a stale frame, or losing the
 /// welcome screen. Uses the same DEBUG fixture launch arguments as
-/// FlintFixtureUITests (onboarded=NO shows the welcome screen).
+/// FlintFixtureUITests onboarding: onboarded=NO plus the "transient"
+/// authorization scenario, because RootView shows the welcome screen only
+/// while authorization is not approved (`-FlintUIPreview` would mark it
+/// approved immediately and skip straight to Today).
 final class FlintVisualLifecycleTests: XCTestCase {
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+    }
+
     func testWelcomeResumesAfterBackgrounding() throws {
         let app = XCUIApplication()
         app.launchArguments = [
             "-flint.onboarded", "NO",
             "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
             "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryL",
-            "-FlintUIPreview",
+            "-FlintUIPreviewAuthorizationScenario", "transient",
         ]
+        defer { app.terminate() }
         app.launch()
 
         let begin = app.buttons["Begin"]
